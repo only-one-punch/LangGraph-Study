@@ -12,7 +12,7 @@ from logging.config import fileConfig
 
 from alembic import context
 from alembic.autogenerate import renderers
-from pgvector.sqlalchemy import VECTOR
+from pgvector.sqlalchemy import Vector as VECTOR
 from sqlalchemy import engine_from_config, pool
 
 # 将项目根目录加入 sys.path，确保 app 包可被正确导入

@@ -148,7 +148,7 @@ def api_client(engine, tables):
     yield client
 
     # 清理测试产生的数据，避免影响其他测试
-    # 按外键依赖顺序删除：tool_calls → agent_events → agent_runs
+    # 按外键依赖顺序删除：tool_calls → agent_events → agent_tasks → agent_runs
     with TestSession() as db:
         demo_run_ids = (
             db.query(AgentRun.id).filter(AgentRun.user_id == DEMO_USER_ID)
@@ -158,6 +158,10 @@ def api_client(engine, tables):
         ).delete(synchronize_session=False)
         db.query(AgentEvent).filter(
             AgentEvent.run_id.in_(demo_run_ids)
+        ).delete(synchronize_session=False)
+        from app.models.agent_task import AgentTask
+        db.query(AgentTask).filter(
+            AgentTask.run_id.in_(demo_run_ids)
         ).delete(synchronize_session=False)
         db.query(AgentRun).filter(AgentRun.user_id == DEMO_USER_ID).delete(synchronize_session=False)
         db.commit()
