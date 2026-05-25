@@ -8,7 +8,7 @@
 
 import uuid
 
-from pgvector.sqlalchemy import VECTOR
+from pgvector.sqlalchemy import Vector as VECTOR
 from sqlalchemy import ForeignKey, String
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
