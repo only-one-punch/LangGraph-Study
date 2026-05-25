@@ -9,6 +9,7 @@ Pytest 全局配置与共享 fixtures。
 import os
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
@@ -20,6 +21,7 @@ sys.path.insert(
 
 from app.core.config import settings
 from app.db.base import Base
+from app.db.session import get_db
 
 
 def _get_test_database_url() -> str:
@@ -105,3 +107,53 @@ def db_session(engine, tables):
     session.close()
     transaction.rollback()
     connection.close()
+
+
+@pytest.fixture
+def api_client(engine, tables):
+    """
+    创建 FastAPI 测试客户端，使用测试数据库覆盖 get_db。
+
+    每个测试函数获取独立的客户端，测试结束后清理相关数据。
+
+    返回：
+        TestClient: FastAPI 测试客户端实例。
+    """
+    from app.main import app as fastapi_app
+    from app.models.user import User
+    from app.models.agent_run import AgentRun
+    from app.models.agent_event import AgentEvent
+    from app.core.constants import DEMO_USER_ID
+
+    TestSession = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+    # 确保 demo user 存在
+    with TestSession() as db:
+        existing = db.query(User).filter(User.id == DEMO_USER_ID).first()
+        if existing is None:
+            db.add(User(id=DEMO_USER_ID, username="demo_user", email="demo@example.com"))
+            db.commit()
+
+    def _override_get_db():
+        db = TestSession()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    fastapi_app.dependency_overrides[get_db] = _override_get_db
+    client = TestClient(fastapi_app)
+
+    yield client
+
+    # 清理测试产生的数据，避免影响其他测试
+    with TestSession() as db:
+        db.query(AgentEvent).filter(
+            AgentEvent.run_id.in_(
+                db.query(AgentRun.id).filter(AgentRun.user_id == DEMO_USER_ID)
+            )
+        ).delete(synchronize_session=False)
+        db.query(AgentRun).filter(AgentRun.user_id == DEMO_USER_ID).delete(synchronize_session=False)
+        db.commit()
+
+    fastapi_app.dependency_overrides.clear()
