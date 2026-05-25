@@ -1,11 +1,11 @@
 """
 Run 路由。
 
-提供 AgentRun 的创建、列表查询、详情查询、SSE 事件流端点。
-Cancel 端点在 Unit 4 中补接。
+提供 AgentRun 的创建、列表查询、详情查询、SSE 事件流、取消端点。
 """
 
 import asyncio
+import datetime
 import json
 import logging
 import uuid
@@ -22,6 +22,31 @@ from app.models.agent_run import AgentRun, RunStatus
 from app.schemas.run import RunCreate, RunListResponse, RunResponse
 
 logger = logging.getLogger(__name__)
+
+# 合法的状态转换字典，P2 不使用 planning 状态
+VALID_TRANSITIONS: dict[RunStatus, set[RunStatus]] = {
+    RunStatus.created: {RunStatus.running, RunStatus.cancelled},
+    RunStatus.running: {RunStatus.completed, RunStatus.failed, RunStatus.cancelled},
+}
+
+
+def _validate_transition(current: RunStatus, target: RunStatus) -> None:
+    """
+    验证状态转换是否合法。
+
+    参数：
+        current: 当前状态。
+        target: 目标状态。
+
+    异常：
+        HTTPException: 409 当转换不合法时。
+    """
+    allowed = VALID_TRANSITIONS.get(current, set())
+    if target not in allowed:
+        raise HTTPException(
+            status_code=409,
+            detail=f"不能从 {current.value} 状态转换为 {target.value} 状态",
+        )
 
 router = APIRouter(tags=["runs"])
 
@@ -254,3 +279,79 @@ def _query_history_events(
         }
         for evt in events
     ]
+
+
+@router.post("/runs/{run_id}/cancel", response_model=RunResponse)
+def cancel_run(
+    run_id: uuid.UUID,
+    db: Session = Depends(get_db),
+) -> AgentRun:
+    """
+    取消正在执行的 Run。
+
+    验证状态后更新为 cancelled，如有 Celery task_id 则 revoke 任务。
+
+    参数：
+        run_id: Run 的 UUID 主键。
+        db: 数据库会话（FastAPI 依赖注入）。
+
+    返回：
+        AgentRun: 更新后的运行记录。
+
+    异常：
+        HTTPException: 404 当 run 不存在，409 当状态不允许取消。
+    """
+    run = db.query(AgentRun).filter(AgentRun.id == run_id).first()
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+
+    # 验证状态转换合法性
+    _validate_transition(run.status, RunStatus.cancelled)
+
+    # 如果有 Celery task_id，revoke 任务
+    if run.celery_task_id:
+        try:
+            from app.worker.celery_app import celery_app
+            celery_app.control.revoke(run.celery_task_id, terminate=True)
+        except Exception:
+            logger.warning("Celery revoke 失败，继续更新数据库状态")
+
+    # 更新状态
+    run.status = RunStatus.cancelled
+    run.completed_at = datetime.datetime.now(datetime.timezone.utc)
+
+    # 写入 cancel 事件
+    cancel_event = AgentEvent(
+        id=uuid.uuid4(),
+        run_id=run_id,
+        event_type="run.cancelled",
+        agent_name="supervisor",
+        data={"reason": "用户取消"},
+        sequence=_get_next_sequence(db, run_id),
+    )
+    db.add(cancel_event)
+    db.commit()
+    db.refresh(run)
+
+    return run
+
+
+def _get_next_sequence(db: Session, run_id: uuid.UUID) -> int:
+    """
+    获取 run 的下一个 sequence 号。
+
+    参数：
+        db: 数据库会话。
+        run_id: Run 的 UUID。
+
+    返回：
+        int: 下一个可用的 sequence 值。
+    """
+    from sqlalchemy import func
+
+    max_seq = (
+        db.query(func.max(AgentEvent.sequence))
+        .filter(AgentEvent.run_id == run_id)
+        .scalar()
+    )
+    return (max_seq or 0) + 1
