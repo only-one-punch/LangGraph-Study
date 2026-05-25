@@ -1,0 +1,394 @@
+"""
+第一批工具实现的单元测试。
+
+覆盖 math.add、docs.read、trace.write_event、memory.search_stub
+四个工具的 happy path、error path 和集成验证。
+"""
+
+import json
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from app.tools.base import ToolError
+from app.tools.registry import ToolRegistry, registry
+
+
+# ---- Fixtures ----
+
+
+@pytest.fixture
+def fresh_registry() -> ToolRegistry:
+    """
+    创建空的 ToolRegistry 实例，手动注册所有 4 个工具。
+
+    避免使用全局 registry 单例，确保测试间状态隔离。
+
+    返回：
+        ToolRegistry: 包含全部 4 个工具的注册表。
+    """
+    reg = ToolRegistry()
+
+    # 手动导入工具函数和 schema，避免触发全局 registry 的注册
+    from app.tools.math_tools import MathAddInput, math_add
+    from app.tools.docs_tools import DocsReadInput, docs_read
+    from app.tools.trace_tools import TraceWriteEventInput, trace_write_event
+    from app.tools.memory_tools import MemorySearchInput, memory_search_stub
+
+    from app.tools.base import ToolDefinition
+
+    reg.register(ToolDefinition(
+        name="math.add",
+        description="计算两个数字的和",
+        input_schema=MathAddInput,
+        tool_fn=math_add,
+        allowed_callers={"all"},
+        timeout_ms=5000,
+    ))
+    reg.register(ToolDefinition(
+        name="docs.read",
+        description="读取文档",
+        input_schema=DocsReadInput,
+        tool_fn=docs_read,
+        allowed_callers={"research", "planner", "reviewer", "react_agent"},
+        timeout_ms=10000,
+    ))
+    reg.register(ToolDefinition(
+        name="trace.write_event",
+        description="写入追踪事件",
+        input_schema=TraceWriteEventInput,
+        tool_fn=trace_write_event,
+        allowed_callers={"system", "react_agent"},
+        timeout_ms=5000,
+    ))
+    reg.register(ToolDefinition(
+        name="memory.search_stub",
+        description="模拟记忆搜索",
+        input_schema=MemorySearchInput,
+        tool_fn=memory_search_stub,
+        allowed_callers={"supervisor", "research", "react_agent"},
+        timeout_ms=5000,
+    ))
+
+    return reg
+
+
+@pytest.fixture
+def docs_base_dir(tmp_path: Path) -> Path:
+    """
+    创建临时 docs 目录和测试文件，并 patch docs_tools 的基准目录。
+
+    通过 patch 替换 docs_tools 模块中的 _DOCS_BASE_DIR，
+    使 docs.read 在测试中使用临时目录而非真实 docs/。
+
+    参数：
+        tmp_path: pytest 提供的临时目录 fixture。
+
+    返回：
+        Path: 临时 docs 目录路径。
+    """
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    # 创建测试用文件
+    (docs_dir / "intro.md").write_text("# 简介\n\n这是测试文档内容。", encoding="utf-8")
+    (docs_dir / "sub").mkdir()
+    (docs_dir / "sub" / "nested.md").write_text("嵌套文档", encoding="utf-8")
+    return docs_dir
+
+
+# ---- math.add 测试 ----
+
+
+class TestMathAdd:
+    """加法工具测试。"""
+
+    def test_add_integers(self, fresh_registry: ToolRegistry) -> None:
+        """
+        两个整数相加返回正确的字符串结果。
+
+        验证 23 + 19 = "42"。
+        """
+        result = fresh_registry.execute_tool(
+            "math.add", "react_agent", {"a": 23, "b": 19}
+        )
+        assert result == "42"
+
+    def test_add_floats(self, fresh_registry: ToolRegistry) -> None:
+        """
+        两个浮点数相加返回正确结果。
+
+        验证浮点运算的精度和格式化。
+        """
+        result = fresh_registry.execute_tool(
+            "math.add", "react_agent", {"a": 1.5, "b": 2.5}
+        )
+        assert result == "4"
+
+    def test_add_negative_numbers(self, fresh_registry: ToolRegistry) -> None:
+        """
+        负数相加返回正确结果。
+        """
+        result = fresh_registry.execute_tool(
+            "math.add", "react_agent", {"a": -5, "b": 3}
+        )
+        assert result == "-2"
+
+    def test_add_all_callers_allowed(self, fresh_registry: ToolRegistry) -> None:
+        """
+        math.add 的 allowed_callers={"all"}，任意 caller 都有权限。
+        """
+        result = fresh_registry.execute_tool(
+            "math.add", "unknown_caller", {"a": 1, "b": 1}
+        )
+        assert result == "2"
+
+
+# ---- docs.read 测试 ----
+
+
+class TestDocsRead:
+    """文档读取工具测试。"""
+
+    def test_read_existing_file(
+        self,
+        fresh_registry: ToolRegistry,
+        docs_base_dir: Path,
+    ) -> None:
+        """
+        读取存在的文件返回正确内容。
+
+        使用临时 docs 目录，patch _DOCS_BASE_DIR。
+        """
+        with patch("app.tools.docs_tools._DOCS_BASE_DIR", docs_base_dir):
+            result = fresh_registry.execute_tool(
+                "docs.read", "react_agent", {"file_path": "intro.md"}
+            )
+        assert "这是测试文档内容" in result
+        assert "# 简介" in result
+
+    def test_read_nested_file(
+        self,
+        fresh_registry: ToolRegistry,
+        docs_base_dir: Path,
+    ) -> None:
+        """
+        读取子目录中的文件。
+        """
+        with patch("app.tools.docs_tools._DOCS_BASE_DIR", docs_base_dir):
+            result = fresh_registry.execute_tool(
+                "docs.read", "react_agent", {"file_path": "sub/nested.md"}
+            )
+        assert result == "嵌套文档"
+
+    def test_read_nonexistent_file(
+        self,
+        fresh_registry: ToolRegistry,
+        docs_base_dir: Path,
+    ) -> None:
+        """
+        读取不存在的文件返回 INTERNAL_ERROR（FileNotFoundError 被捕获）。
+        """
+        with patch("app.tools.docs_tools._DOCS_BASE_DIR", docs_base_dir):
+            result = fresh_registry.execute_tool(
+                "docs.read", "react_agent", {"file_path": "nonexistent.md"}
+            )
+        assert isinstance(result, ToolError)
+        assert result.error_code == "INTERNAL_ERROR"
+        assert result.tool_name == "docs.read"
+        assert "不存在" in result.message
+
+    def test_path_traversal_rejected(
+        self,
+        fresh_registry: ToolRegistry,
+        docs_base_dir: Path,
+    ) -> None:
+        """
+        包含 ".." 的路径被拒绝，返回 INTERNAL_ERROR（ValueError 被捕获）。
+        """
+        with patch("app.tools.docs_tools._DOCS_BASE_DIR", docs_base_dir):
+            result = fresh_registry.execute_tool(
+                "docs.read", "react_agent", {"file_path": "../../../etc/passwd"}
+            )
+        assert isinstance(result, ToolError)
+        assert result.error_code == "INTERNAL_ERROR"
+        assert result.tool_name == "docs.read"
+        assert ".." in result.message
+
+    def test_unauthorized_caller_denied(
+        self, fresh_registry: ToolRegistry
+    ) -> None:
+        """
+        未授权的 caller 被拒绝。
+        """
+        result = fresh_registry.execute_tool(
+            "docs.read", "unknown_agent", {"file_path": "intro.md"}
+        )
+        assert isinstance(result, ToolError)
+        assert result.error_code == "PERMISSION_DENIED"
+
+
+# ---- trace.write_event 测试 ----
+
+
+class TestTraceWriteEvent:
+    """追踪事件写入工具测试。"""
+
+    def test_write_event_returns_confirmation(
+        self, fresh_registry: ToolRegistry
+    ) -> None:
+        """
+        写入事件返回确认字符串 "event written"。
+        """
+        result = fresh_registry.execute_tool(
+            "trace.write_event", "system", {"event_type": "test", "data": {}}
+        )
+        assert result == "event written"
+
+    def test_write_event_with_data(
+        self, fresh_registry: ToolRegistry
+    ) -> None:
+        """
+        带附加数据写入事件仍返回确认。
+        """
+        result = fresh_registry.execute_tool(
+            "trace.write_event",
+            "react_agent",
+            {"event_type": "decision", "data": {"step": 1}},
+        )
+        assert result == "event written"
+
+    def test_unauthorized_caller_denied(
+        self, fresh_registry: ToolRegistry
+    ) -> None:
+        """
+        未授权的 caller 被拒绝。
+        """
+        result = fresh_registry.execute_tool(
+            "trace.write_event", "research", {"event_type": "test", "data": {}}
+        )
+        assert isinstance(result, ToolError)
+        assert result.error_code == "PERMISSION_DENIED"
+
+    def test_missing_required_field(
+        self, fresh_registry: ToolRegistry
+    ) -> None:
+        """
+        缺少必填字段 event_type 返回校验错误。
+        """
+        result = fresh_registry.execute_tool(
+            "trace.write_event", "system", {"data": {}}
+        )
+        assert isinstance(result, ToolError)
+        assert result.error_code == "TOOL_VALIDATION_ERROR"
+
+
+# ---- memory.search_stub 测试 ----
+
+
+class TestMemorySearchStub:
+    """记忆搜索 Stub 工具测试。"""
+
+    def test_search_returns_mock_results(
+        self, fresh_registry: ToolRegistry
+    ) -> None:
+        """
+        搜索返回 mock JSON 结果，包含查询文本。
+        """
+        result = fresh_registry.execute_tool(
+            "memory.search_stub", "react_agent", {"query": "test"}
+        )
+        parsed = json.loads(result)
+        assert len(parsed) == 1
+        assert parsed[0]["content"] == "mock result for 'test'"
+        assert parsed[0]["score"] == 0.95
+
+    def test_search_with_different_query(
+        self, fresh_registry: ToolRegistry
+    ) -> None:
+        """
+        不同查询文本返回对应的 mock 结果。
+        """
+        result = fresh_registry.execute_tool(
+            "memory.search_stub", "research", {"query": "LangGraph 教程"}
+        )
+        parsed = json.loads(result)
+        assert "LangGraph 教程" in parsed[0]["content"]
+
+    def test_search_with_custom_top_k(
+        self, fresh_registry: ToolRegistry
+    ) -> None:
+        """
+        传入 top_k 参数，stub 仍返回固定的 1 条结果。
+        """
+        result = fresh_registry.execute_tool(
+            "memory.search_stub",
+            "supervisor",
+            {"query": "test", "top_k": 5},
+        )
+        parsed = json.loads(result)
+        # stub 实现固定返回 1 条，不受 top_k 影响
+        assert len(parsed) == 1
+
+    def test_unauthorized_caller_denied(
+        self, fresh_registry: ToolRegistry
+    ) -> None:
+        """
+        未授权的 caller 被拒绝。
+        """
+        result = fresh_registry.execute_tool(
+            "memory.search_stub", "planner", {"query": "test"}
+        )
+        assert isinstance(result, ToolError)
+        assert result.error_code == "PERMISSION_DENIED"
+
+
+# ---- 集成测试：注册表完整性 ----
+
+
+class TestRegistryIntegration:
+    """工具注册表集成验证。"""
+
+    def test_all_four_tools_registered_in_global_registry(self) -> None:
+        """
+        全局 registry 中应包含全部 4 个工具。
+
+        验证模块导入时自动注册机制工作正常。
+        """
+        # 全局 registry 在 __init__.py 导入时已完成注册
+        assert registry.get("math.add") is not None
+        assert registry.get("docs.read") is not None
+        assert registry.get("trace.write_event") is not None
+        assert registry.get("memory.search_stub") is not None
+
+    def test_tool_definitions_have_correct_metadata(self) -> None:
+        """
+        验证每个工具的元数据（allowed_callers、timeout_ms）正确。
+        """
+        math_tool = registry.get("math.add")
+        assert "all" in math_tool.allowed_callers
+        assert math_tool.timeout_ms == 5000
+
+        docs_tool = registry.get("docs.read")
+        assert "react_agent" in docs_tool.allowed_callers
+        assert docs_tool.timeout_ms == 10000
+
+        trace_tool = registry.get("trace.write_event")
+        assert trace_tool.allowed_callers == {"system", "react_agent"}
+        assert trace_tool.timeout_ms == 5000
+
+        memory_tool = registry.get("memory.search_stub")
+        assert memory_tool.allowed_callers == {"supervisor", "research", "react_agent"}
+        assert memory_tool.timeout_ms == 5000
+
+    def test_langchain_tools_conversion(self) -> None:
+        """
+        全局 registry 的 all_langchain_tools() 返回 4 个 StructuredTool。
+        """
+        lc_tools = registry.all_langchain_tools()
+        tool_names = [t.name for t in lc_tools]
+        assert "math.add" in tool_names
+        assert "docs.read" in tool_names
+        assert "trace.write_event" in tool_names
+        assert "memory.search_stub" in tool_names

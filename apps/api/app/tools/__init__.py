@@ -8,6 +8,13 @@
 from app.tools.base import ToolDefinition, ToolError
 from app.tools.registry import ToolRegistry, registry
 
+# 导入工具模块触发注册
+# 每个工具模块在导入时调用 registry.register() 完成自注册
+import app.tools.math_tools  # noqa: F401
+import app.tools.docs_tools  # noqa: F401
+import app.tools.trace_tools  # noqa: F401
+import app.tools.memory_tools  # noqa: F401
+
 __all__ = [
     "ToolDefinition",
     "ToolError",
