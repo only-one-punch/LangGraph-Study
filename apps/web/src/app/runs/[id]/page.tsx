@@ -2,7 +2,7 @@
 
 import { useEffect, useState, useCallback } from "react";
 import Link from "next/link";
-import { getRun, cancelRun, createEventSource, type Run, type AgentEvent } from "@/lib/api";
+import { getRun, cancelRun, createEventSource, type Run, type AgentEvent, type ToolCall, getToolCalls } from "@/lib/api";
 
 const STATUS_COLORS: Record<string, string> = {
   created: "bg-gray-500/20 text-gray-400",
@@ -15,12 +15,21 @@ const STATUS_COLORS: Record<string, string> = {
 
 const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
 
+const TOOL_CALL_STATUS_COLORS: Record<string, string> = {
+  pending: "text-gray-400",
+  success: "text-green-400",
+  error: "text-red-400",
+  timeout: "text-yellow-400",
+  permission_denied: "text-orange-400",
+};
+
 export default function RunDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const [runId, setRunId] = useState<string>("");
   const [run, setRun] = useState<Run | null>(null);
   const [events, setEvents] = useState<AgentEvent[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [sseStatus, setSseStatus] = useState<"connecting" | "connected" | "closed">("connecting");
+  const [toolCalls, setToolCalls] = useState<ToolCall[]>([]);
 
   // 解析 params
   useEffect(() => {
@@ -61,8 +70,9 @@ export default function RunDetailPage({ params }: { params: Promise<{ id: string
         ) {
           es.close();
           setSseStatus("closed");
-          // 刷新 run 状态
+          // 刷新 run 状态和工具调用记录
           getRun(runId).then(setRun);
+          refreshToolCalls();
         }
       } catch {
         // 忽略解析错误
@@ -86,6 +96,16 @@ export default function RunDetailPage({ params }: { params: Promise<{ id: string
       setRun(updated);
     } catch (e) {
       setError(e instanceof Error ? e.message : "取消失败");
+    }
+  }, [runId]);
+
+  const refreshToolCalls = useCallback(async () => {
+    if (!runId) return;
+    try {
+      const res = await getToolCalls(runId);
+      setToolCalls(res.items);
+    } catch {
+      // 工具调用加载失败不影响主流程
     }
   }, [runId]);
 
@@ -183,36 +203,138 @@ export default function RunDetailPage({ params }: { params: Promise<{ id: string
                     等待事件...
                   </div>
                 )}
-                {events.map((evt) => (
-                  <div
-                    key={evt.id}
-                    className="px-4 py-2 border-b border-gray-800/50 hover:bg-gray-900/50"
-                  >
-                    <div className="flex items-center gap-3">
-                      <span className="text-gray-600 text-xs">
-                        {formatTime(evt.created_at || null)}
-                      </span>
-                      <span className="text-blue-400">{evt.event_type}</span>
-                      {evt.agent_name && (
-                        <span className="text-purple-400 text-xs">
-                          [{evt.agent_name}]
+                {events.map((evt) => {
+                  const isToolCall = evt.event_type === "tool.call";
+                  const isToolResult = evt.event_type === "tool.result";
+                  const data = evt.data || {};
+
+                  return (
+                    <div
+                      key={evt.id}
+                      className="px-4 py-2 border-b border-gray-800/50 hover:bg-gray-900/50"
+                    >
+                      <div className="flex items-center gap-3">
+                        <span className="text-gray-600 text-xs">
+                          {formatTime(evt.created_at || null)}
                         </span>
+                        <span
+                          className={
+                            isToolCall
+                              ? "text-amber-400"
+                              : isToolResult
+                                ? "text-emerald-400"
+                                : "text-blue-400"
+                          }
+                        >
+                          {evt.event_type}
+                        </span>
+                        {evt.agent_name && (
+                          <span className="text-purple-400 text-xs">
+                            [{evt.agent_name}]
+                          </span>
+                        )}
+                        {isToolCall && data.tool_name ? (
+                          <span className="text-cyan-400 text-xs font-semibold">
+                            {String(data.tool_name)}
+                          </span>
+                        ) : null}
+                        {isToolResult && data.status ? (
+                          <span
+                            className={`text-xs ${TOOL_CALL_STATUS_COLORS[String(data.status)] || "text-gray-400"}`}
+                          >
+                            {String(data.status)}
+                          </span>
+                        ) : null}
+                        {isToolResult && data.duration_ms != null ? (
+                          <span className="text-gray-600 text-xs">
+                            {String(data.duration_ms)}ms
+                          </span>
+                        ) : null}
+                      </div>
+                      {isToolCall && data.input ? (
+                        <details className="mt-1" open>
+                          <summary className="text-amber-500/70 text-xs cursor-pointer hover:text-amber-400">
+                            input
+                          </summary>
+                          <pre className="text-xs text-gray-500 mt-1 whitespace-pre-wrap">
+                            {JSON.stringify(data.input, null, 2)}
+                          </pre>
+                        </details>
+                      ) : null}
+                      {isToolResult && (data.output || data.error_code) ? (
+                        <details className="mt-1" open>
+                          <summary className="text-emerald-500/70 text-xs cursor-pointer hover:text-emerald-400">
+                            {data.error_code ? "error" : "output"}
+                          </summary>
+                          <pre className="text-xs text-gray-500 mt-1 whitespace-pre-wrap">
+                            {JSON.stringify(data.error_code ? { error_code: data.error_code, message: data.output } : data.output, null, 2)}
+                          </pre>
+                        </details>
+                      ) : null}
+                      {evt.data && !isToolCall && !isToolResult && (
+                        <details className="mt-1">
+                          <summary className="text-gray-600 text-xs cursor-pointer hover:text-gray-400">
+                            data
+                          </summary>
+                          <pre className="text-xs text-gray-500 mt-1 whitespace-pre-wrap">
+                            {JSON.stringify(evt.data, null, 2)}
+                          </pre>
+                        </details>
                       )}
                     </div>
-                    {evt.data && (
-                      <details className="mt-1">
-                        <summary className="text-gray-600 text-xs cursor-pointer hover:text-gray-400">
-                          data
-                        </summary>
-                        <pre className="text-xs text-gray-500 mt-1 whitespace-pre-wrap">
-                          {JSON.stringify(evt.data, null, 2)}
-                        </pre>
-                      </details>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
+
+            {/* 工具调用面板 */}
+            {toolCalls.length > 0 && (
+              <details className="mt-4 rounded-lg border border-gray-800 bg-gray-950 overflow-hidden" open>
+                <summary className="px-4 py-2 border-b border-gray-800 text-sm text-gray-500 font-mono cursor-pointer hover:text-gray-400">
+                  工具调用 ({toolCalls.length})
+                </summary>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs font-mono">
+                    <thead>
+                      <tr className="border-b border-gray-800 text-gray-500">
+                        <th className="px-3 py-2 text-left">工具</th>
+                        <th className="px-3 py-2 text-left">调用方</th>
+                        <th className="px-3 py-2 text-left">输入</th>
+                        <th className="px-3 py-2 text-left">状态</th>
+                        <th className="px-3 py-2 text-left">输出</th>
+                        <th className="px-3 py-2 text-right">耗时</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {toolCalls.map((tc) => (
+                        <tr key={tc.id} className="border-b border-gray-800/50 hover:bg-gray-900/50">
+                          <td className="px-3 py-2 text-cyan-400">{tc.tool_name}</td>
+                          <td className="px-3 py-2 text-gray-500">{tc.caller}</td>
+                          <td className="px-3 py-2 text-gray-500 max-w-[200px] truncate">
+                            {tc.input_json ? JSON.stringify(tc.input_json) : "-"}
+                          </td>
+                          <td className={`px-3 py-2 ${TOOL_CALL_STATUS_COLORS[tc.status] || "text-gray-400"}`}>
+                            {tc.status}
+                          </td>
+                          <td className="px-3 py-2 text-gray-500 max-w-[200px] truncate">
+                            {tc.error_code ? (
+                              <span className="text-red-400">{tc.error_code}</span>
+                            ) : tc.output_json ? (
+                              JSON.stringify(tc.output_json)
+                            ) : (
+                              "-"
+                            )}
+                          </td>
+                          <td className="px-3 py-2 text-right text-gray-600">
+                            {tc.duration_ms != null ? `${tc.duration_ms}ms` : "-"}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+            )}
           </>
         ) : (
           <div className="text-center py-12 text-gray-500">加载中...</div>

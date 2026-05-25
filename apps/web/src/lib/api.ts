@@ -91,6 +91,43 @@ export async function cancelRun(runId: string): Promise<Run> {
   return res.json();
 }
 
+export interface ToolCall {
+  id: string;
+  run_id: string;
+  task_id: string | null;
+  caller: string;
+  tool_name: string;
+  input_json: Record<string, unknown> | null;
+  output_json: Record<string, unknown> | null;
+  status: "pending" | "success" | "error" | "timeout" | "permission_denied";
+  duration_ms: number | null;
+  error_code: string | null;
+  created_at: string;
+}
+
+export interface ToolCallListResponse {
+  items: ToolCall[];
+  total: number;
+}
+
+/**
+ * 获取 Run 的工具调用记录列表。
+ */
+export async function getToolCalls(
+  runId: string,
+  params?: { limit?: number; offset?: number },
+): Promise<ToolCallListResponse> {
+  const searchParams = new URLSearchParams();
+  if (params?.limit) searchParams.set("limit", String(params.limit));
+  if (params?.offset) searchParams.set("offset", String(params.offset));
+
+  const query = searchParams.toString();
+  const url = `${API_BASE}/runs/${runId}/tool-calls${query ? `?${query}` : ""}`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`获取 Tool Calls 失败: ${res.status}`);
+  return res.json();
+}
+
 /**
  * 创建 SSE 连接，直接连接到 FastAPI。
  *
