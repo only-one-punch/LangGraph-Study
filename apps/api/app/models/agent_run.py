@@ -44,6 +44,10 @@ class AgentRun(Base):
         UUID(as_uuid=True), nullable=True,
         comment="LangGraph 检查点恢复用的线程 ID",
     )
+    celery_task_id: Mapped[str | None] = mapped_column(
+        String(255), nullable=True,
+        comment="Celery 异步任务的 task_id，用于 cancel 和状态追踪",
+    )
     goal: Mapped[str] = mapped_column(Text, nullable=False, comment="用户输入的运行目标")
     status: Mapped[RunStatus] = mapped_column(
         Enum(RunStatus, name="run_status", create_constraint=True),

@@ -2,6 +2,7 @@
 Run CRUD 路由。
 
 提供 AgentRun 的创建、列表查询、详情查询三个端点。
+创建成功后派发 Celery 异步任务执行 mock agent。
 Cancel 端点和 SSE 端点分别在 Unit 4 和 Unit 3 中补接。
 """
 
@@ -24,10 +25,10 @@ def create_run(
     db: Session = Depends(get_db),
 ) -> AgentRun:
     """
-    创建新的 Agent Run。
+    创建新的 Agent Run 并派发 Celery 异步任务。
 
     使用 demo user UUID 关联，状态初始为 created。
-    Celery 任务派发在 Unit 2 中补接。
+    创建成功后派发 run_agent_task 异步执行 mock agent。
 
     参数：
         body: 创建请求体，包含 goal 字段。
@@ -44,6 +45,15 @@ def create_run(
     db.add(run)
     db.commit()
     db.refresh(run)
+
+    # 派发 Celery 任务
+    from app.worker.tasks import run_agent_task
+
+    result = run_agent_task.delay(str(run.id))
+    run.celery_task_id = result.id
+    db.commit()
+    db.refresh(run)
+
     return run
 
 
