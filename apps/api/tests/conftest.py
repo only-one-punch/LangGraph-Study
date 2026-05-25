@@ -123,6 +123,7 @@ def api_client(engine, tables):
     from app.models.user import User
     from app.models.agent_run import AgentRun
     from app.models.agent_event import AgentEvent
+    from app.models.tool_call import ToolCall
     from app.core.constants import DEMO_USER_ID
 
     TestSession = sessionmaker(bind=engine, autocommit=False, autoflush=False)
@@ -147,11 +148,16 @@ def api_client(engine, tables):
     yield client
 
     # 清理测试产生的数据，避免影响其他测试
+    # 按外键依赖顺序删除：tool_calls → agent_events → agent_runs
     with TestSession() as db:
+        demo_run_ids = (
+            db.query(AgentRun.id).filter(AgentRun.user_id == DEMO_USER_ID)
+        )
+        db.query(ToolCall).filter(
+            ToolCall.run_id.in_(demo_run_ids)
+        ).delete(synchronize_session=False)
         db.query(AgentEvent).filter(
-            AgentEvent.run_id.in_(
-                db.query(AgentRun.id).filter(AgentRun.user_id == DEMO_USER_ID)
-            )
+            AgentEvent.run_id.in_(demo_run_ids)
         ).delete(synchronize_session=False)
         db.query(AgentRun).filter(AgentRun.user_id == DEMO_USER_ID).delete(synchronize_session=False)
         db.commit()

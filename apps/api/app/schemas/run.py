@@ -2,7 +2,8 @@
 Run API 请求/响应 DTO。
 
 定义 AgentRun 相关的 Pydantic schema，
-分为请求模型（RunCreate）和响应模型（RunResponse / RunListResponse）。
+分为请求模型（RunCreate）和响应模型（RunResponse / RunListResponse），
+以及工具调用查询的响应模型（ToolCallResponse / ToolCallListResponse）。
 """
 
 import datetime
@@ -11,6 +12,7 @@ import uuid
 from pydantic import BaseModel, Field
 
 from app.models.agent_run import RunStatus
+from app.models.tool_call import ToolCallStatus
 
 
 class RunCreate(BaseModel):
@@ -63,4 +65,50 @@ class RunListResponse(BaseModel):
     """
 
     items: list[RunResponse]
+    total: int
+
+
+class ToolCallResponse(BaseModel):
+    """
+    工具调用记录的响应体。
+
+    属性：
+        id: 工具调用记录的 UUID 主键。
+        run_id: 关联的 Run 的 UUID。
+        task_id: 关联的 Task 的 UUID（P3 阶段始终为 None）。
+        caller: 调用方 Agent 名称。
+        tool_name: 工具标识。
+        input_json: 工具输入参数。
+        output_json: 工具返回结果。
+        status: 工具调用状态。
+        duration_ms: 执行耗时（毫秒）。
+        error_code: 错误分类（如有）。
+        created_at: 创建时间。
+    """
+
+    id: uuid.UUID
+    run_id: uuid.UUID
+    task_id: uuid.UUID | None = None
+    caller: str
+    tool_name: str
+    input_json: dict | None = None
+    output_json: dict | None = None
+    status: ToolCallStatus
+    duration_ms: int | None = None
+    error_code: str | None = None
+    created_at: datetime.datetime
+
+    model_config = {"from_attributes": True}
+
+
+class ToolCallListResponse(BaseModel):
+    """
+    工具调用列表的响应体。
+
+    属性：
+        items: 工具调用响应列表。
+        total: 符合条件的工具调用总数。
+    """
+
+    items: list[ToolCallResponse]
     total: int

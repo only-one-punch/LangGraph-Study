@@ -19,7 +19,14 @@ from app.core.event_bus import event_bus
 from app.db.session import get_db
 from app.models.agent_event import AgentEvent
 from app.models.agent_run import AgentRun, RunStatus
-from app.schemas.run import RunCreate, RunListResponse, RunResponse
+from app.models.tool_call import ToolCall
+from app.schemas.run import (
+    RunCreate,
+    RunListResponse,
+    RunResponse,
+    ToolCallListResponse,
+    ToolCallResponse,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -355,3 +362,46 @@ def _get_next_sequence(db: Session, run_id: uuid.UUID) -> int:
         .scalar()
     )
     return (max_seq or 0) + 1
+
+
+@router.get("/runs/{run_id}/tool-calls", response_model=ToolCallListResponse)
+def list_tool_calls(
+    run_id: uuid.UUID,
+    limit: int = Query(50, ge=1, le=200, description="每页数量"),
+    offset: int = Query(0, ge=0, description="偏移量"),
+    db: Session = Depends(get_db),
+) -> dict:
+    """
+    查询指定 Run 的工具调用记录。
+
+    按 created_at 升序排列，支持分页。
+    每次工具调用的完整输入输出、执行状态和耗时都可查询。
+
+    参数：
+        run_id: Run 的 UUID 主键。
+        limit: 每页数量，默认 50。
+        offset: 偏移量，默认 0。
+        db: 数据库会话（FastAPI 依赖注入）。
+
+    返回：
+        dict: 包含 items 列表和 total 总数的字典。
+
+    异常：
+        HTTPException: 404 当 run 不存在时。
+    """
+    # 先验证 run 存在
+    run = db.query(AgentRun).filter(AgentRun.id == run_id).first()
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+
+    query = db.query(ToolCall).filter(ToolCall.run_id == run_id)
+
+    total = query.count()
+    items = (
+        query.order_by(ToolCall.created_at.asc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+
+    return {"items": items, "total": total}

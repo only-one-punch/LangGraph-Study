@@ -2,11 +2,14 @@
 Celery 任务定义。
 
 定义 run_agent_task 异步任务，在 Worker 中加载 Run
-并调用 mock agent 执行。使用 lazy import 避免循环依赖。
+并根据是否配置了 OpenAI API key 决定使用真实 LangGraph 图
+还是回退到 mock agent 执行。使用 lazy import 避免循环依赖。
 """
 
 import logging
 import uuid
+
+from sqlalchemy.orm import Session
 
 from app.worker.celery_app import celery_app
 
@@ -18,15 +21,16 @@ def run_agent_task(self, run_id: str) -> None:
     """
     异步执行 Agent Run 的 Celery 任务。
 
-    在 Worker 进程中加载 Run 记录，调用 mock agent 执行流程，
-    异常时更新状态为 failed。
+    在 Worker 进程中加载 Run 记录，根据是否配置了 openai_api_key
+    决定执行路径：有 key 时使用真实 LangGraph ReAct 图，无 key 时
+    回退到 mock agent 保持 P2 Demo 可用。异常时更新状态为 failed。
 
     参数：
         self: Celery 任务实例（bind=True）。
         run_id: 要执行的 Run 的 UUID 字符串。
     """
     # lazy import 避免循环依赖
-    from app.agents.mock_agent import run_mock_agent
+    from app.core.config import settings
     from app.db.session import SessionLocal
     from app.models.agent_run import AgentRun, RunStatus
 
@@ -44,8 +48,15 @@ def run_agent_task(self, run_id: str) -> None:
             logger.warning("Run %s 状态为 %s，跳过执行", run_id, run.status.value)
             return
 
-        logger.info("开始执行 Run %s", run_id)
-        run_mock_agent(run_uuid, session)
+        # 检测 API key 决定使用真实图还是 mock agent
+        if settings.openai_api_key:
+            logger.info("开始使用 LangGraph 图执行 Run %s", run_id)
+            _run_with_graph(run_uuid, session)
+        else:
+            logger.info("未配置 API key，回退到 mock agent 执行 Run %s", run_id)
+            from app.agents.mock_agent import run_mock_agent
+            run_mock_agent(run_uuid, session)
+
         logger.info("Run %s 执行完成", run_id)
 
     except Exception as e:
@@ -66,3 +77,68 @@ def run_agent_task(self, run_id: str) -> None:
 
     finally:
         session.close()
+
+
+def _run_with_graph(run_uuid: uuid.UUID, session: Session) -> None:
+    """
+    使用真实 LangGraph ReAct 图执行 Agent Run。
+
+    创建 ChatOpenAI 实例，构建初始状态和运行配置，
+    调用 react_graph.invoke() 执行完整的 ReAct 工具调用循环。
+    执行完成后更新 Run 状态为 completed。
+
+    参数：
+        run_uuid: 要执行的 Run 的 UUID。
+        session: SQLAlchemy 数据库会话，传递给图节点用于持久化。
+
+    异常：
+        图执行过程中的异常向上传播，由调用方统一处理状态更新。
+    """
+    import datetime
+
+    from langchain_core.messages import HumanMessage
+    from langchain_openai import ChatOpenAI
+
+    from app.core.config import settings
+    from app.graph import react_graph
+    from app.models.agent_run import AgentRun, RunStatus
+
+    run = session.query(AgentRun).filter(AgentRun.id == run_uuid).first()
+
+    # 更新状态为 running 并记录开始时间
+    run.status = RunStatus.running
+    run.started_at = datetime.datetime.now(datetime.timezone.utc)
+    session.commit()
+
+    # 创建 LLM 实例，通过 config 注入图中便于测试时替换
+    llm = ChatOpenAI(
+        model=settings.openai_model,
+        api_key=settings.openai_api_key,
+    )
+
+    # 构建初始状态：用户的 goal 作为第一条 HumanMessage
+    initial_state = {
+        "messages": [HumanMessage(content=run.goal)],
+        "run_id": str(run_uuid),
+        "iteration_count": 0,
+        "sequence_counter": 0,
+    }
+
+    # 构建 config：将运行时依赖通过 configurable 传递给图节点
+    config = {
+        "configurable": {
+            "llm": llm,
+            "session": session,
+            "run_id": str(run_uuid),
+            "caller": "react_agent",
+        }
+    }
+
+    # 执行 ReAct 图，工具调用过程中 tool node 自动写入
+    # tool_calls 表、agent_events 表并通过 event_bus 发布
+    react_graph.invoke(initial_state, config)
+
+    # 图执行成功，更新状态为 completed
+    run.status = RunStatus.completed
+    run.completed_at = datetime.datetime.now(datetime.timezone.utc)
+    session.commit()
