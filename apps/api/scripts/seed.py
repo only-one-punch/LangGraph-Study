@@ -12,13 +12,13 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
+from app.core.constants import DEMO_USER_ID
 from app.models.agent_event import AgentEvent
 from app.models.agent_run import AgentRun, RunStatus
 from app.models.agent_task import AgentTask, TaskStatus
 from app.models.user import User
 
-# 固定 UUID 确保种子数据可重复执行
-DEMO_USER_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
+# 固定 UUID 确保种子数据可重复执行（DEMO_USER_ID 从 constants 共享）
 DEMO_RUN_ID = uuid.UUID("00000000-0000-0000-0000-000000000002")
 DEMO_TASK_ID = uuid.UUID("00000000-0000-0000-0000-000000000003")
 DEMO_EVENT_CREATED_ID = uuid.UUID("00000000-0000-0000-0000-000000000004")
