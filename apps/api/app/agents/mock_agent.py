@@ -39,8 +39,8 @@ def run_mock_agent(run_id: uuid.UUID, session: Session) -> None:
     """
     执行 Mock Agent 的 5 步模拟流程。
 
-    每步写入 agent_events 并更新 agent_runs 状态。
-    步骤 3-4 之间 sleep 1-2 秒模拟真实工作。
+    每步写入 agent_events、更新 agent_runs 状态、
+    并通过 event_bus 发布实时事件到 Redis。
 
     参数：
         run_id: 要执行的 Run 的 UUID。
@@ -71,6 +71,22 @@ def run_mock_agent(run_id: uuid.UUID, session: Session) -> None:
             session.add(event)
             session.commit()
             logger.info("Mock agent step %d: %s", i, step["event_type"])
+
+            # 发布实时事件到 Redis
+            try:
+                from app.core.event_bus import event_bus
+
+                event_bus.publish(run_id, {
+                    "id": str(event.id),
+                    "run_id": str(run_id),
+                    "event_type": step["event_type"],
+                    "agent_name": step["agent_name"],
+                    "data": step["data"],
+                    "sequence": i,
+                    "created_at": event.created_at.isoformat() if event.created_at else None,
+                })
+            except Exception:
+                logger.warning("Redis publish 失败，不影响数据库写入")
 
             # 步骤 2-3 之间模拟工作延迟
             if i in (2, 3):

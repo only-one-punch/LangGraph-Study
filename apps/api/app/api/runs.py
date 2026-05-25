@@ -1,20 +1,27 @@
 """
-Run CRUD 路由。
+Run 路由。
 
-提供 AgentRun 的创建、列表查询、详情查询三个端点。
-创建成功后派发 Celery 异步任务执行 mock agent。
-Cancel 端点和 SSE 端点分别在 Unit 4 和 Unit 3 中补接。
+提供 AgentRun 的创建、列表查询、详情查询、SSE 事件流端点。
+Cancel 端点在 Unit 4 中补接。
 """
 
+import asyncio
+import json
+import logging
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
+from starlette.responses import StreamingResponse
 
 from app.core.constants import DEMO_USER_ID
+from app.core.event_bus import event_bus
 from app.db.session import get_db
+from app.models.agent_event import AgentEvent
 from app.models.agent_run import AgentRun, RunStatus
 from app.schemas.run import RunCreate, RunListResponse, RunResponse
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["runs"])
 
@@ -116,3 +123,134 @@ def get_run(
     if run is None:
         raise HTTPException(status_code=404, detail="Run not found")
     return run
+
+
+@router.get("/runs/{run_id}/events")
+async def stream_run_events(
+    run_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    """
+    通过 SSE 实时推送 Run 事件流。
+
+    先查询数据库历史事件补发，再订阅 Redis 频道推送实时事件。
+    客户端断开时清理连接。
+
+    参数：
+        run_id: Run 的 UUID 主键。
+        request: FastAPI Request 对象，用于检测客户端断开。
+        db: 数据库会话（FastAPI 依赖注入）。
+
+    返回：
+        StreamingResponse: SSE 事件流。
+    """
+    # 验证 run 存在
+    run = db.query(AgentRun).filter(AgentRun.id == run_id).first()
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+
+    # 获取 Last-Event-ID 用于重连去重
+    last_event_id = request.headers.get("Last-Event-ID")
+    last_sequence = int(last_event_id) if last_event_id else 0
+
+    async def event_generator():
+        """SSE 事件生成器。"""
+        # 1. 先订阅 Redis 频道（开始缓冲实时消息）
+        subscriber = event_bus.subscribe(run_id)
+        sub_iter = subscriber.__aiter__()
+
+        try:
+            # 2. 查询数据库历史事件（通过 run_in_executor 包装同步查询）
+            loop = asyncio.get_event_loop()
+            history_events = await loop.run_in_executor(
+                None,
+                _query_history_events,
+                db,
+                run_id,
+                last_sequence,
+            )
+
+            # 3. 发送历史事件
+            for evt in history_events:
+                sse_data = json.dumps(evt, default=str)
+                yield f"id: {evt['sequence']}\ndata: {sse_data}\n\n"
+
+            # 4. 消费 Redis 实时事件
+            run_finished = run.status in (
+                RunStatus.completed,
+                RunStatus.failed,
+                RunStatus.cancelled,
+            )
+
+            if not run_finished:
+                async for event_data in sub_iter:
+                    if await request.is_disconnected():
+                        break
+                    sequence = event_data.get("sequence", 0)
+                    sse_data = json.dumps(event_data, default=str)
+                    yield f"id: {sequence}\ndata: {sse_data}\n\n"
+
+                    # 检测终态事件
+                    if event_data.get("event_type") in (
+                        "run.completed",
+                        "run.failed",
+                        "run.cancelled",
+                    ):
+                        break
+
+        finally:
+            # 清理 async generator
+            try:
+                await sub_iter.aclose()
+            except Exception:
+                pass
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+def _query_history_events(
+    db: Session,
+    run_id: uuid.UUID,
+    last_sequence: int,
+) -> list[dict]:
+    """
+    查询数据库中已有的历史事件。
+
+    参数：
+        db: 数据库会话。
+        run_id: Run 的 UUID。
+        last_sequence: 上次接收到的最后 sequence，仅返回后续事件。
+
+    返回：
+        list[dict]: 事件字典列表。
+    """
+    query = (
+        db.query(AgentEvent)
+        .filter(AgentEvent.run_id == run_id)
+        .order_by(AgentEvent.sequence)
+    )
+    if last_sequence > 0:
+        query = query.filter(AgentEvent.sequence > last_sequence)
+
+    events = query.all()
+    return [
+        {
+            "id": str(evt.id),
+            "run_id": str(evt.run_id),
+            "event_type": evt.event_type,
+            "agent_name": evt.agent_name,
+            "data": evt.data,
+            "sequence": evt.sequence,
+            "created_at": evt.created_at.isoformat() if evt.created_at else None,
+        }
+        for evt in events
+    ]
