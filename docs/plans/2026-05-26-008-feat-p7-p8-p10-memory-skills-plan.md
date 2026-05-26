@@ -1,7 +1,7 @@
 ---
 title: "feat: P7 短期记忆 + P8 长期记忆 + P10 Skills System"
 type: feat
-status: active
+status: completed
 date: 2026-05-26
 origin: docs/分阶段执行文档.md (Section 9: P7, Section 10: P8, Section 12: P10)
 ---
