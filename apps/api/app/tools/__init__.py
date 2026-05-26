@@ -14,6 +14,7 @@ import app.tools.math_tools  # noqa: F401
 import app.tools.docs_tools  # noqa: F401
 import app.tools.trace_tools  # noqa: F401
 import app.tools.memory_tools  # noqa: F401
+import app.tools.sandbox_tools  # noqa: F401
 
 __all__ = [
     "ToolDefinition",

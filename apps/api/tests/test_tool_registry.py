@@ -440,3 +440,109 @@ class TestExecuteTool:
         # Pydantic v2 默认 'ignore' 额外字段，所以应该成功
         # 如果需要严格拒绝额外字段，需要在 schema 中配置 model_config
         assert result == "3.0"
+
+
+# ---- ACL 工具过滤（P4 子 Agent） ----
+
+
+@pytest.fixture
+def registry_with_mixed_acl(empty_registry: ToolRegistry) -> ToolRegistry:
+    """
+    包含多种 ACL 配置工具的注册表。
+
+    用于测试 get_tools_for_caller 按 ACL 过滤工具的场景。
+
+    返回：
+        ToolRegistry: 包含 public、restricted 和 no-access 工具的注册表。
+    """
+    # 公开工具（所有 caller 可用）
+    empty_registry.register(ToolDefinition(
+        name="math.add",
+        description="加法",
+        input_schema=MathAddInput,
+        tool_fn=add_fn,
+        allowed_callers={"all"},
+        timeout_ms=5000,
+    ))
+    # 受限工具（仅 research 和 planner 可用）
+    empty_registry.register(ToolDefinition(
+        name="docs.read",
+        description="读取文档",
+        input_schema=NoArgInput,
+        tool_fn=no_arg_fn,
+        allowed_callers={"research", "planner"},
+        timeout_ms=5000,
+    ))
+    # 受限工具（仅 builder 可用）
+    empty_registry.register(ToolDefinition(
+        name="sandbox.write_file",
+        description="写文件",
+        input_schema=NoArgInput,
+        tool_fn=no_arg_fn,
+        allowed_callers={"builder"},
+        timeout_ms=5000,
+    ))
+    return empty_registry
+
+
+class TestGetToolsForCaller:
+    """get_tools_for_caller ACL 过滤测试。"""
+
+    def test_research_gets_public_and_allowed_tools(
+        self, registry_with_mixed_acl: ToolRegistry
+    ) -> None:
+        """
+        research caller 获得 math.add（all 通配）+ docs.read（显式授权）。
+        """
+        tools = registry_with_mixed_acl.get_tools_for_caller("research")
+        names = {t.name for t in tools}
+        assert names == {"math.add", "docs.read"}
+
+    def test_builder_gets_own_tools_plus_public(
+        self, registry_with_mixed_acl: ToolRegistry
+    ) -> None:
+        """
+        builder caller 获得 sandbox.write_file + math.add（all 通配）。
+        """
+        tools = registry_with_mixed_acl.get_tools_for_caller("builder")
+        names = {t.name for t in tools}
+        assert names == {"sandbox.write_file", "math.add"}
+
+    def test_supervisor_gets_only_public_tools(
+        self, registry_with_mixed_acl: ToolRegistry
+    ) -> None:
+        """
+        supervisor caller 只获得 math.add（all 通配），无专属工具。
+        """
+        tools = registry_with_mixed_acl.get_tools_for_caller("supervisor")
+        names = {t.name for t in tools}
+        assert names == {"math.add"}
+
+    def test_unknown_caller_gets_only_public_tools(
+        self, registry_with_mixed_acl: ToolRegistry
+    ) -> None:
+        """
+        未配置的 caller 只能获得 "all" 通配工具。
+        """
+        tools = registry_with_mixed_acl.get_tools_for_caller("unknown_agent")
+        names = {t.name for t in tools}
+        assert names == {"math.add"}
+
+    def test_empty_registry_returns_empty_list(
+        self, empty_registry: ToolRegistry
+    ) -> None:
+        """
+        空注册表返回空列表。
+        """
+        tools = empty_registry.get_tools_for_caller("research")
+        assert tools == []
+
+    def test_returns_structured_tools(
+        self, registry_with_mixed_acl: ToolRegistry
+    ) -> None:
+        """
+        返回的工具是 StructuredTool 实例。
+        """
+        tools = registry_with_mixed_acl.get_tools_for_caller("research")
+        for tool in tools:
+            assert isinstance(tool, StructuredTool)

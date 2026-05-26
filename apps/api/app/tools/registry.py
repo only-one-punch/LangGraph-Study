@@ -154,6 +154,37 @@ class ToolRegistry:
             result.append(lc_tool)
         return result
 
+    def get_tools_for_caller(self, caller: str) -> list[StructuredTool]:
+        """
+        按 ACL 权限过滤并返回指定调用方可用的工具列表。
+
+        遍历所有注册工具，返回 allowed_callers 包含 caller 或 "all"
+        的 StructuredTool 列表，用于 bind_tools() 时限制子 Agent 可见工具。
+
+        参数：
+            caller: 调用方标识，如 "research"、"builder"、"supervisor"。
+
+        返回：
+            list[StructuredTool]: 该调用方有权限使用的 LangChain 工具列表。
+
+        示例：
+            >>> tools = registry.get_tools_for_caller("research")
+            >>> [t.name for t in tools]
+            ['docs.read', 'memory.search_stub', 'math.add']
+        """
+        result: list[StructuredTool] = []
+        for tool_def in self._tools.values():
+            # 匹配 ACL：caller 在 allowed_callers 中，或 allowed_callers 包含 "all"
+            if caller in tool_def.allowed_callers or "all" in tool_def.allowed_callers:
+                lc_tool = StructuredTool.from_function(
+                    func=tool_def.tool_fn,
+                    name=tool_def.name,
+                    description=tool_def.description,
+                    args_schema=tool_def.input_schema,
+                )
+                result.append(lc_tool)
+        return result
+
     def execute_tool(
         self,
         tool_name: str,

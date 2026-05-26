@@ -72,6 +72,31 @@ def fresh_registry() -> ToolRegistry:
         timeout_ms=5000,
     ))
 
+    # P4 Builder sandbox stub 工具
+    from app.tools.sandbox_tools import (
+        SandboxWriteFileInput,
+        SandboxExecuteCommandInput,
+        sandbox_write_file,
+        sandbox_execute_command,
+    )
+
+    reg.register(ToolDefinition(
+        name="sandbox.write_file",
+        description="写文件（stub）",
+        input_schema=SandboxWriteFileInput,
+        tool_fn=sandbox_write_file,
+        allowed_callers={"builder"},
+        timeout_ms=5000,
+    ))
+    reg.register(ToolDefinition(
+        name="sandbox.execute_command",
+        description="执行命令（stub）",
+        input_schema=SandboxExecuteCommandInput,
+        tool_fn=sandbox_execute_command,
+        allowed_callers={"builder"},
+        timeout_ms=5000,
+    ))
+
     return reg
 
 
@@ -350,9 +375,9 @@ class TestMemorySearchStub:
 class TestRegistryIntegration:
     """工具注册表集成验证。"""
 
-    def test_all_four_tools_registered_in_global_registry(self) -> None:
+    def test_all_tools_registered_in_global_registry(self) -> None:
         """
-        全局 registry 中应包含全部 4 个工具。
+        全局 registry 中应包含全部 6 个工具。
 
         验证模块导入时自动注册机制工作正常。
         """
@@ -361,6 +386,8 @@ class TestRegistryIntegration:
         assert registry.get("docs.read") is not None
         assert registry.get("trace.write_event") is not None
         assert registry.get("memory.search_stub") is not None
+        assert registry.get("sandbox.write_file") is not None
+        assert registry.get("sandbox.execute_command") is not None
 
     def test_tool_definitions_have_correct_metadata(self) -> None:
         """
@@ -384,7 +411,7 @@ class TestRegistryIntegration:
 
     def test_langchain_tools_conversion(self) -> None:
         """
-        全局 registry 的 all_langchain_tools() 返回 4 个 StructuredTool。
+        全局 registry 的 all_langchain_tools() 返回 6 个 StructuredTool。
         """
         lc_tools = registry.all_langchain_tools()
         tool_names = [t.name for t in lc_tools]
@@ -392,3 +419,107 @@ class TestRegistryIntegration:
         assert "docs.read" in tool_names
         assert "trace.write_event" in tool_names
         assert "memory.search_stub" in tool_names
+        assert "sandbox.write_file" in tool_names
+        assert "sandbox.execute_command" in tool_names
+
+
+# ---- sandbox.write_file 和 sandbox.execute_command 测试 ----
+
+
+class TestSandboxWriteFile:
+    """Builder 模拟写文件工具测试。"""
+
+    def test_write_file_returns_success_message(
+        self, fresh_registry: ToolRegistry
+    ) -> None:
+        """
+        写文件返回包含路径的成功消息。
+        """
+        result = fresh_registry.execute_tool(
+            "sandbox.write_file",
+            "builder",
+            {"file_path": "test.py", "content": "print('hi')"},
+        )
+        assert "file written: test.py" in result
+
+    def test_write_file_with_different_path(
+        self, fresh_registry: ToolRegistry
+    ) -> None:
+        """
+        不同文件路径返回对应的消息。
+        """
+        result = fresh_registry.execute_tool(
+            "sandbox.write_file",
+            "builder",
+            {"file_path": "src/main.py", "content": "def main(): pass"},
+        )
+        assert "file written: src/main.py" in result
+
+    def test_unauthorized_caller_denied(
+        self, fresh_registry: ToolRegistry
+    ) -> None:
+        """
+        非 builder caller 被拒绝。
+        """
+        result = fresh_registry.execute_tool(
+            "sandbox.write_file",
+            "research",
+            {"file_path": "test.py", "content": "test"},
+        )
+        assert isinstance(result, ToolError)
+        assert result.error_code == "PERMISSION_DENIED"
+
+
+class TestSandboxExecuteCommand:
+    """Builder 模拟命令执行工具测试。"""
+
+    def test_execute_command_returns_success(
+        self, fresh_registry: ToolRegistry
+    ) -> None:
+        """
+        执行命令返回模拟成功结果，包含命令和退出码。
+        """
+        result = fresh_registry.execute_tool(
+            "sandbox.execute_command",
+            "builder",
+            {"program": "python", "args": ["-m", "pytest"]},
+        )
+        assert "executed: python -m pytest" in result
+        assert "exit_code: 0" in result
+
+    def test_execute_command_no_args(
+        self, fresh_registry: ToolRegistry
+    ) -> None:
+        """
+        无参数执行返回仅程序名。
+        """
+        result = fresh_registry.execute_tool(
+            "sandbox.execute_command",
+            "builder",
+            {"program": "ls"},
+        )
+        assert "executed: ls" in result
+        assert "exit_code: 0" in result
+
+    def test_unauthorized_caller_denied(
+        self, fresh_registry: ToolRegistry
+    ) -> None:
+        """
+        非 builder caller 被拒绝。
+        """
+        result = fresh_registry.execute_tool(
+            "sandbox.execute_command",
+            "react_agent",
+            {"program": "python", "args": ["test.py"]},
+        )
+        assert isinstance(result, ToolError)
+        assert result.error_code == "PERMISSION_DENIED"
+
+    def test_sandbox_tools_registered_in_global_registry(self) -> None:
+        """
+        全局 registry 包含 sandbox 工具。
+        """
+        assert registry.get("sandbox.write_file") is not None
+        assert registry.get("sandbox.execute_command") is not None
+        assert registry.get("sandbox.write_file").allowed_callers == {"builder"}
+        assert registry.get("sandbox.execute_command").allowed_callers == {"builder"}
