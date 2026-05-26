@@ -1,7 +1,10 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.evals import router as evals_router
 from app.api.runs import router as runs_router
+from app.api.sandbox import router as sandbox_router
+from app.api.tools import router as tools_router
 from app.core.config import settings
 
 app = FastAPI(
@@ -19,6 +22,9 @@ app.add_middleware(
 )
 
 app.include_router(runs_router, prefix="/api")
+app.include_router(evals_router, prefix="/api")
+app.include_router(sandbox_router, prefix="/api")
+app.include_router(tools_router, prefix="/api")
 
 
 @app.get("/health")

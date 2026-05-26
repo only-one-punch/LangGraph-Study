@@ -18,6 +18,69 @@ from app.worker.celery_app import celery_app
 logger = logging.getLogger(__name__)
 
 
+@celery_app.task(bind=True, name="run_eval_suite_task")
+def run_eval_suite_task(
+    self,
+    case_ids: list[str] | None = None,
+    run_all: bool = False,
+) -> dict:
+    """
+    异步执行评估套件的 Celery 任务。
+
+    创建 EvalRunner 实例并执行评估套件，收集多维度指标。
+    使用 SessionLocal() 手动管理 DB session 生命周期。
+    单个 case 失败不会阻断整个套件执行。
+
+    参数：
+        self: Celery 任务实例（bind=True）。
+        case_ids: 要执行的评估用例 UUID 字符串列表，为 None 时执行全部活跃用例。
+        run_all: 是否执行全部活跃用例。
+
+    返回：
+        dict: 包含 total（总数）和 completed（完成数）的执行摘要。
+    """
+    import uuid as _uuid
+
+    from app.db.session import SessionLocal
+    from app.evals.runner import EvalRunner
+
+    session = SessionLocal()
+
+    try:
+        # 将字符串 ID 转换为 UUID
+        parsed_ids = None
+        if case_ids and not run_all:
+            parsed_ids = [_uuid.UUID(cid) for cid in case_ids]
+
+        runner = EvalRunner(session)
+        results = runner.run_suite(case_ids=parsed_ids)
+
+        # 统计执行结果
+        completed = sum(1 for r in results if r.error_details is None)
+        failed = sum(1 for r in results if r.error_details is not None)
+
+        logger.info(
+            "评估套件执行完成: task_id=%s, total=%d, completed=%d, failed=%d",
+            self.request.id,
+            len(results),
+            completed,
+            failed,
+        )
+
+        return {
+            "total": len(results),
+            "completed": completed,
+            "failed": failed,
+        }
+
+    except Exception as e:
+        logger.exception("评估套件执行异常: %s", e)
+        return {"total": 0, "completed": 0, "failed": 0, "error": str(e)}
+
+    finally:
+        session.close()
+
+
 @celery_app.task(bind=True, name="run_agent_task")
 def run_agent_task(self, run_id: str) -> None:
     """
