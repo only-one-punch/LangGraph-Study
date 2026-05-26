@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     langchain_api_key: str = ""
     langchain_project: str = "agent-team-harness"
 
-    model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
+    model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
 
 settings = Settings()

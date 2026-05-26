@@ -59,8 +59,9 @@ def call_model(state: ReActState, config: RunnableConfig) -> dict[str, Any]:
     run_id_str: str = configurable.get("run_id", "")
     bus = configurable.get("event_bus")
 
-    # 将所有注册工具绑定到 LLM，使模型能感知可调用的工具
-    bound_llm = llm.bind_tools(registry.all_langchain_tools())
+    # 优先使用 config 中注入的过滤工具集（子 Agent 模式），否则回退到全部工具（P3 模式）
+    tools = configurable.get("tools") or registry.all_langchain_tools()
+    bound_llm = llm.bind_tools(tools)
 
     # 使用完整消息历史调用 LLM，保持上下文连续性
     response = bound_llm.invoke(state["messages"])
@@ -68,8 +69,11 @@ def call_model(state: ReActState, config: RunnableConfig) -> dict[str, Any]:
     # 发布 agent.step 事件，展示 LLM 回复或工具调用意图
     iteration = state["iteration_count"] + 1
     seq = state.get("sequence_counter", 0) + 1
+    agent_name = configurable.get("caller", "react_agent")
+    task_id = configurable.get("task_id")
     _publish_agent_step(
         session, run_id_str, bus, iteration, response, seq,
+        agent_name=agent_name, task_id=task_id,
     )
 
     return {
@@ -146,8 +150,15 @@ def call_tools(state: ReActState, config: RunnableConfig) -> dict[str, Any]:
     session: Session = configurable.get("session")
     run_id_str: str = configurable.get("run_id", "")
     caller: str = configurable.get("caller", "react_agent")
+    task_id_str: str | None = configurable.get("task_id")
 
     run_id = uuid.UUID(run_id_str) if run_id_str else uuid.uuid4()
+    task_id: uuid.UUID | None = None
+    if task_id_str:
+        try:
+            task_id = uuid.UUID(task_id_str)
+        except (ValueError, AttributeError):
+            logger.warning("task_id 格式无效: %s，忽略", task_id_str)
 
     # 从 state 获取当前序列号，用于事件排序
     sequence_counter = state.get("sequence_counter", 0)
@@ -209,7 +220,7 @@ def call_tools(state: ReActState, config: RunnableConfig) -> dict[str, Any]:
             # 写入 tool_calls 审计记录
             tool_call_record = ToolCall(
                 run_id=run_id,
-                task_id=None,
+                task_id=task_id,
                 caller=caller,
                 tool_name=tool_name,
                 input_json=tool_args,
@@ -350,6 +361,8 @@ def _publish_agent_step(
     iteration: int,
     response: AIMessage,
     sequence: int,
+    agent_name: str = "react_agent",
+    task_id: uuid.UUID | None = None,
 ) -> None:
     """
     发布 agent.step 事件，展示 LLM 当前轮次的回复。
@@ -365,6 +378,8 @@ def _publish_agent_step(
         iteration: 当前迭代次数。
         response: LLM 返回的 AIMessage。
         sequence: 事件序列号，必须唯一以避免前端去重误删。
+        agent_name: 产生事件的 Agent 名称，默认 "react_agent"（P3 兼容）。
+        task_id: 关联的子任务 UUID，P4 子 Agent 模式使用。
     """
     if not session or not run_id_str:
         return
@@ -391,7 +406,7 @@ def _publish_agent_step(
             id=evt_id,
             run_id=run_id,
             event_type="agent.step",
-            agent_name="react_agent",
+            agent_name=agent_name,
             data=data,
             sequence=sequence,
         )
@@ -404,7 +419,7 @@ def _publish_agent_step(
                     "id": str(evt_id),
                     "run_id": run_id_str,
                     "event_type": "agent.step",
-                    "agent_name": "react_agent",
+                    "agent_name": agent_name,
                     "data": data,
                     "sequence": sequence,
                     "created_at": event.created_at.isoformat() if event.created_at else None,
