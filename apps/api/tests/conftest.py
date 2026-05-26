@@ -143,9 +143,10 @@ def api_client(engine, tables):
             db.close()
 
     fastapi_app.dependency_overrides[get_db] = _override_get_db
-    client = TestClient(fastapi_app)
 
-    yield client
+    # 使用 context manager 触发 FastAPI lifespan（含 MCP sub-app 初始化）
+    with TestClient(fastapi_app) as client:
+        yield client
 
     # 清理测试产生的数据，避免影响其他测试
     # 按外键依赖顺序删除：eval_results → eval_cases → tool_calls → agent_events → agent_tasks → agent_runs

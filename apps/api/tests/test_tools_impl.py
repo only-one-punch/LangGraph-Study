@@ -1,7 +1,7 @@
 """
 第一批工具实现的单元测试。
 
-覆盖 math.add、docs.read、trace.write_event、memory.search_stub
+覆盖 math.add、docs.read、trace.write_event、memory.search
 四个工具的 happy path、error path 和集成验证。
 """
 
@@ -35,7 +35,7 @@ def fresh_registry() -> ToolRegistry:
     from app.tools.math_tools import MathAddInput, math_add
     from app.tools.docs_tools import DocsReadInput, docs_read
     from app.tools.trace_tools import TraceWriteEventInput, trace_write_event
-    from app.tools.memory_tools import MemorySearchInput, memory_search_stub
+    from app.tools.memory_tools import MemorySearchInput, memory_search
 
     from app.tools.base import ToolDefinition
 
@@ -64,10 +64,10 @@ def fresh_registry() -> ToolRegistry:
         timeout_ms=5000,
     ))
     reg.register(ToolDefinition(
-        name="memory.search_stub",
-        description="模拟记忆搜索",
+        name="memory.search",
+        description="搜索相关记忆",
         input_schema=MemorySearchInput,
-        tool_fn=memory_search_stub,
+        tool_fn=memory_search,
         allowed_callers={"supervisor", "research", "react_agent"},
         timeout_ms=5000,
     ))
@@ -309,52 +309,74 @@ class TestTraceWriteEvent:
         assert result.error_code == "TOOL_VALIDATION_ERROR"
 
 
-# ---- memory.search_stub 测试 ----
+# ---- memory.search 测试 ----
 
 
 class TestMemorySearchStub:
-    """记忆搜索 Stub 工具测试。"""
+    """记忆搜索工具测试（mock embedding 和检索服务）。"""
 
-    def test_search_returns_mock_results(
+    def test_search_returns_results(
         self, fresh_registry: ToolRegistry
     ) -> None:
         """
-        搜索返回 mock JSON 结果，包含查询文本。
+        搜索返回 JSON 格式的记忆结果。
         """
-        result = fresh_registry.execute_tool(
-            "memory.search_stub", "react_agent", {"query": "test"}
-        )
-        parsed = json.loads(result)
-        assert len(parsed) == 1
-        assert parsed[0]["content"] == "mock result for 'test'"
-        assert parsed[0]["score"] == 0.95
+        # 构建模拟的检索结果（MemorySearchResult 结构）
+        mock_memory_item = MagicMock()
+        mock_memory_item.content = "用户偏好中文注释"
+        mock_memory_item.memory_type.value = "user_preference"
+        mock_memory_item.importance = 8
+        mock_result = MagicMock()
+        mock_result.memory_item = mock_memory_item
+        mock_result.similarity = 0.88
 
-    def test_search_with_different_query(
+        mock_session = MagicMock()
+
+        with patch("app.memory.embedding.embedding_service") as mock_emb, \
+             patch("app.memory.retrieval.memory_retrieval_service") as mock_ret, \
+             patch("app.tools.sandbox_tools._current_session") as mock_ctx:
+            mock_emb.embed_text.return_value = [0.1] * 1536
+            mock_ret.search.return_value = [mock_result]
+            mock_ctx.get.return_value = mock_session
+
+            result = fresh_registry.execute_tool(
+                "memory.search", "react_agent", {"query": "test"}
+            )
+            parsed = json.loads(result)
+            assert len(parsed) == 1
+            assert "中文注释" in parsed[0]["content"]
+
+    def test_search_no_session_returns_empty(
         self, fresh_registry: ToolRegistry
     ) -> None:
         """
-        不同查询文本返回对应的 mock 结果。
+        无 DB session 时返回空结果。
         """
-        result = fresh_registry.execute_tool(
-            "memory.search_stub", "research", {"query": "LangGraph 教程"}
-        )
-        parsed = json.loads(result)
-        assert "LangGraph 教程" in parsed[0]["content"]
+        with patch("app.tools.sandbox_tools._current_session") as mock_ctx:
+            mock_ctx.get.return_value = None
 
-    def test_search_with_custom_top_k(
+            result = fresh_registry.execute_tool(
+                "memory.search", "research", {"query": "LangGraph 教程"}
+            )
+            parsed = json.loads(result)
+            assert parsed == []
+
+    def test_search_embedding_failure_returns_empty(
         self, fresh_registry: ToolRegistry
     ) -> None:
         """
-        传入 top_k 参数，stub 仍返回固定的 1 条结果。
+        Embedding 服务失败时返回空结果（best-effort）。
         """
-        result = fresh_registry.execute_tool(
-            "memory.search_stub",
-            "supervisor",
-            {"query": "test", "top_k": 5},
-        )
-        parsed = json.loads(result)
-        # stub 实现固定返回 1 条，不受 top_k 影响
-        assert len(parsed) == 1
+        with patch("app.memory.embedding.embedding_service") as mock_emb, \
+             patch("app.tools.sandbox_tools._current_session") as mock_ctx:
+            mock_emb.embed_text.side_effect = RuntimeError("API error")
+            mock_ctx.get.return_value = MagicMock()
+
+            result = fresh_registry.execute_tool(
+                "memory.search", "supervisor", {"query": "test", "top_k": 5}
+            )
+            parsed = json.loads(result)
+            assert parsed == []
 
     def test_unauthorized_caller_denied(
         self, fresh_registry: ToolRegistry
@@ -363,7 +385,7 @@ class TestMemorySearchStub:
         未授权的 caller 被拒绝。
         """
         result = fresh_registry.execute_tool(
-            "memory.search_stub", "planner", {"query": "test"}
+            "memory.search", "planner", {"query": "test"}
         )
         assert isinstance(result, ToolError)
         assert result.error_code == "PERMISSION_DENIED"
@@ -385,7 +407,7 @@ class TestRegistryIntegration:
         assert registry.get("math.add") is not None
         assert registry.get("docs.read") is not None
         assert registry.get("trace.write_event") is not None
-        assert registry.get("memory.search_stub") is not None
+        assert registry.get("memory.search") is not None
         assert registry.get("sandbox.write_file") is not None
         assert registry.get("sandbox.execute_command") is not None
 
@@ -405,20 +427,21 @@ class TestRegistryIntegration:
         assert trace_tool.allowed_callers == {"system", "react_agent"}
         assert trace_tool.timeout_ms == 5000
 
-        memory_tool = registry.get("memory.search_stub")
-        assert memory_tool.allowed_callers == {"supervisor", "research", "react_agent"}
-        assert memory_tool.timeout_ms == 5000
+        memory_tool = registry.get("memory.search")
+        assert {"supervisor", "research", "react_agent"}.issubset(memory_tool.allowed_callers)
+        assert memory_tool.timeout_ms == 10000
 
     def test_langchain_tools_conversion(self) -> None:
         """
-        全局 registry 的 all_langchain_tools() 返回 6 个 StructuredTool。
+        全局 registry 的 all_langchain_tools() 返回包含所有已注册工具的 StructuredTool。
         """
         lc_tools = registry.all_langchain_tools()
         tool_names = [t.name for t in lc_tools]
         assert "math.add" in tool_names
         assert "docs.read" in tool_names
         assert "trace.write_event" in tool_names
-        assert "memory.search_stub" in tool_names
+        assert "memory.search" in tool_names
+        assert "memory.write_proposal" in tool_names
         assert "sandbox.write_file" in tool_names
         assert "sandbox.execute_command" in tool_names
 
