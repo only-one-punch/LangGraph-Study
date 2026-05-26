@@ -19,11 +19,14 @@ from app.core.event_bus import event_bus
 from app.db.session import get_db
 from app.models.agent_event import AgentEvent
 from app.models.agent_run import AgentRun, RunStatus
+from app.models.agent_task import AgentTask
 from app.models.tool_call import ToolCall
 from app.schemas.run import (
     RunCreate,
     RunListResponse,
     RunResponse,
+    TaskListResponse,
+    TaskResponse,
     ToolCallListResponse,
     ToolCallResponse,
 )
@@ -403,5 +406,39 @@ def list_tool_calls(
         .limit(limit)
         .all()
     )
+
+    return {"items": items, "total": total}
+
+
+@router.get("/runs/{run_id}/tasks", response_model=TaskListResponse)
+def list_tasks(
+    run_id: uuid.UUID,
+    db: Session = Depends(get_db),
+) -> dict:
+    """
+    查询指定 Run 的子任务列表。
+
+    按 order_index 升序排列，返回每个子任务的 Agent 名称、
+    描述、执行状态和输出摘要。
+
+    参数：
+        run_id: Run 的 UUID 主键。
+        db: 数据库会话（FastAPI 依赖注入）。
+
+    返回：
+        dict: 包含 items 列表和 total 总数的字典。
+
+    异常：
+        HTTPException: 404 当 run 不存在时。
+    """
+    # 先验证 run 存在
+    run = db.query(AgentRun).filter(AgentRun.id == run_id).first()
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+
+    query = db.query(AgentTask).filter(AgentTask.run_id == run_id)
+
+    total = query.count()
+    items = query.order_by(AgentTask.order_index.asc()).all()
 
     return {"items": items, "total": total}

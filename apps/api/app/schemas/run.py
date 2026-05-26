@@ -112,3 +112,43 @@ class ToolCallListResponse(BaseModel):
 
     items: list[ToolCallResponse]
     total: int
+
+
+class TaskResponse(BaseModel):
+    """
+    子任务记录的响应体。
+
+    属性：
+        id: 任务 UUID 主键。
+        agent_name: 执行此任务的 Agent 名称。
+        description: 任务描述。
+        status: 任务状态（pending/running/completed/failed/skipped）。
+        output_summary: 子 Agent 返回的摘要。
+        order_index: 任务在计划中的执行顺序。
+        created_at: 创建时间。
+        updated_at: 更新时间。
+    """
+
+    id: uuid.UUID
+    agent_name: str
+    description: str
+    status: str
+    output_summary: str | None = None
+    order_index: int
+    created_at: datetime.datetime
+    updated_at: datetime.datetime
+
+    model_config = {"from_attributes": True}
+
+
+class TaskListResponse(BaseModel):
+    """
+    子任务列表的响应体。
+
+    属性：
+        items: 任务响应列表。
+        total: 符合条件的任务总数。
+    """
+
+    items: list[TaskResponse]
+    total: int

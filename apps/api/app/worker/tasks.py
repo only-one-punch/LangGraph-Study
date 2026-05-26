@@ -3,10 +3,12 @@ Celery 任务定义。
 
 定义 run_agent_task 异步任务，在 Worker 中加载 Run
 并根据是否配置了 OpenAI API key 决定使用真实 LangGraph 图
-还是回退到 mock agent 执行。使用 lazy import 避免循环依赖。
+还是回退到 mock agent 执行。支持 SUPERVISOR_MODE 环境变量
+切换为多 Agent 编排模式。使用 lazy import 避免循环依赖。
 """
 
 import logging
+import os
 import uuid
 
 from sqlalchemy.orm import Session
@@ -23,7 +25,8 @@ def run_agent_task(self, run_id: str) -> None:
 
     在 Worker 进程中加载 Run 记录，根据是否配置了 openai_api_key
     决定执行路径：有 key 时使用真实 LangGraph ReAct 图，无 key 时
-    回退到 mock agent 保持 P2 Demo 可用。异常时更新状态为 failed。
+    回退到 mock agent 保持 P2 Demo 可用。SUPERVISOR_MODE=enabled 时
+    使用多 Agent 编排图。异常时更新状态为 failed。
 
     参数：
         self: Celery 任务实例（bind=True）。
@@ -48,14 +51,19 @@ def run_agent_task(self, run_id: str) -> None:
             logger.warning("Run %s 状态为 %s，跳过执行", run_id, run.status.value)
             return
 
-        # 检测 API key 决定使用真实图还是 mock agent
-        if settings.openai_api_key:
-            logger.info("开始使用 LangGraph 图执行 Run %s", run_id)
-            _run_with_graph(run_uuid, session)
-        else:
+        # 检测执行模式
+        supervisor_mode = os.environ.get("SUPERVISOR_MODE", "").lower() == "enabled"
+
+        if not settings.openai_api_key:
             logger.info("未配置 API key，回退到 mock agent 执行 Run %s", run_id)
             from app.agents.mock_agent import run_mock_agent
             run_mock_agent(run_uuid, session)
+        elif supervisor_mode:
+            logger.info("使用 Supervisor 多 Agent 模式执行 Run %s", run_id)
+            _run_with_supervisor(run_uuid, session)
+        else:
+            logger.info("使用 LangGraph ReAct 图执行 Run %s", run_id)
+            _run_with_graph(run_uuid, session)
 
         logger.info("Run %s 执行完成", run_id)
 
@@ -170,6 +178,94 @@ def _run_with_graph(run_uuid: uuid.UUID, session: Session) -> None:
     # 发布 run.completed 事件，使用图内最终 sequence + 1
     final_seq = final_state.get("sequence_counter", seq[0]) + 1
     _publish_event(session, run_uuid, "run.completed", "react_agent", summary, _event_bus, final_seq)
+
+
+def _run_with_supervisor(run_uuid: uuid.UUID, session: Session) -> None:
+    """
+    使用 Supervisor 多 Agent 编排图执行 Agent Run。
+
+    与 _run_with_graph 类似，但使用 supervisor_graph 替代 react_graph。
+    Supervisor 会拆解任务并调度多个子 Agent 顺序执行。
+
+    参数：
+        run_uuid: 要执行的 Run 的 UUID。
+        session: SQLAlchemy 数据库会话。
+
+    异常：
+        图执行过程中的异常向上传播，由调用方统一处理状态更新。
+    """
+    import datetime
+
+    from langchain_core.messages import HumanMessage
+    from langchain_openai import ChatOpenAI
+
+    from app.core.config import settings
+    from app.graph.supervisor_graph import supervisor_graph
+    from app.models.agent_run import AgentRun, RunStatus
+
+    from app.core.event_bus import event_bus as _event_bus
+
+    run = session.query(AgentRun).filter(AgentRun.id == run_uuid).first()
+
+    seq = [0]
+
+    # 更新状态为 running
+    run.status = RunStatus.running
+    run.started_at = datetime.datetime.now(datetime.timezone.utc)
+    session.commit()
+
+    # 发布 run.started 事件
+    seq[0] += 1
+    _publish_event(session, run_uuid, "run.started", "supervisor", {"status": "running"}, _event_bus, seq[0])
+
+    # 创建 LLM 实例
+    llm_kwargs: dict = {
+        "model": settings.openai_model,
+        "api_key": settings.openai_api_key,
+    }
+    if settings.openai_base_url:
+        llm_kwargs["base_url"] = settings.openai_base_url
+    llm = ChatOpenAI(**llm_kwargs)
+
+    # 构建初始状态
+    initial_state = {
+        "messages": [HumanMessage(content=run.goal)],
+        "run_id": str(run_uuid),
+        "tasks": [],
+        "current_task_index": 0,
+        "retry_count": 0,
+        "iteration_count": 0,
+        "sequence_counter": seq[0],
+    }
+
+    # 构建 config
+    config = {
+        "configurable": {
+            "llm": llm,
+            "session": session,
+            "run_id": str(run_uuid),
+            "event_bus": _event_bus,
+        }
+    }
+
+    # 执行 Supervisor 图
+    final_state = supervisor_graph.invoke(initial_state, config)
+
+    # 提取最终报告
+    summary = {"phase": "completed", "mode": "supervisor"}
+    final_message = final_state["messages"][-1] if final_state.get("messages") else None
+    if hasattr(final_message, "content") and final_message.content:
+        summary["final_answer"] = final_message.content
+
+    # 更新状态为 completed
+    run.status = RunStatus.completed
+    run.completed_at = datetime.datetime.now(datetime.timezone.utc)
+    run.state_summary = summary
+    session.commit()
+
+    # 发布 run.completed 事件
+    final_seq = final_state.get("sequence_counter", seq[0]) + 1
+    _publish_event(session, run_uuid, "run.completed", "supervisor", summary, _event_bus, final_seq)
 
 
 def _publish_event(
