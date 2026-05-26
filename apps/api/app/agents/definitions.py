@@ -77,25 +77,32 @@ PLANNER_CONFIG = AgentConfig(
     description="负责制定实施方案",
 )
 
-# Builder 角色：负责代码构建（P4 使用模拟工具）
+# Builder 角色：负责代码构建
 BUILDER_CONFIG = AgentConfig(
     name="builder",
     system_prompt=(
         "你是一个构建 Agent。根据规划方案，使用可用工具编写代码文件并执行验证。"
         "按照方案逐步实现，每一步都输出清晰的构建结果。"
     ),
-    allowed_tools={"sandbox.write_file", "sandbox.execute_command"},
+    allowed_tools={
+        "sandbox.write_file",
+        "sandbox.execute_command",
+        "sandbox.read_file",
+        "sandbox.list_files",
+    },
     description="负责代码构建和文件操作",
 )
 
-# Reviewer 角色：负责质量审查
+# Reviewer 角色：负责质量审查，可检查沙箱产物
 REVIEWER_CONFIG = AgentConfig(
     name="reviewer",
     system_prompt=(
         "你是一个审查 Agent。检查 Builder 的输出是否符合规划方案的要求。"
-        "评估代码质量、功能完整性和正确性。通过时输出 'PASS'，未通过时输出 'FAIL' 并说明原因。"
+        "评估代码质量、功能完整性和正确性。"
+        "使用 sandbox.read_file 和 sandbox.list_files 检查 Builder 在沙箱中生成的代码和测试结果。"
+        "通过时输出 'PASS'，未通过时输出 'FAIL' 并说明原因。"
     ),
-    allowed_tools={"docs.read"},
+    allowed_tools={"docs.read", "sandbox.read_file", "sandbox.list_files"},
     description="负责质量审查和验证",
 )
 

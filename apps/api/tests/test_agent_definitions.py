@@ -69,18 +69,32 @@ class TestAgentRegistry:
 
     def test_builder_tools(self):
         """
-        Builder Agent 应有 sandbox 模拟工具权限。
+        Builder Agent 应有全部 4 个 sandbox 工具权限。
         """
         assert AGENT_REGISTRY["builder"].allowed_tools == {
             "sandbox.write_file",
             "sandbox.execute_command",
+            "sandbox.read_file",
+            "sandbox.list_files",
         }
 
     def test_reviewer_tools(self):
         """
-        Reviewer Agent 应有 docs.read 工具权限。
+        Reviewer Agent 应有 docs.read + sandbox 只读工具权限。
         """
-        assert AGENT_REGISTRY["reviewer"].allowed_tools == {"docs.read"}
+        assert AGENT_REGISTRY["reviewer"].allowed_tools == {
+            "docs.read",
+            "sandbox.read_file",
+            "sandbox.list_files",
+        }
+
+    def test_reviewer_cannot_write_or_execute(self):
+        """
+        Reviewer Agent 不能写文件或执行命令。
+        """
+        tools = AGENT_REGISTRY["reviewer"].allowed_tools
+        assert "sandbox.write_file" not in tools
+        assert "sandbox.execute_command" not in tools
 
     def test_memory_tools(self):
         """

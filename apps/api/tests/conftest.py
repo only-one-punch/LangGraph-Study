@@ -160,6 +160,10 @@ def api_client(engine, tables):
             AgentEvent.run_id.in_(demo_run_ids)
         ).delete(synchronize_session=False)
         from app.models.agent_task import AgentTask
+        from app.models.sandbox_artifact import SandboxArtifact
+        db.query(SandboxArtifact).filter(
+            SandboxArtifact.run_id.in_(demo_run_ids)
+        ).delete(synchronize_session=False)
         db.query(AgentTask).filter(
             AgentTask.run_id.in_(demo_run_ids)
         ).delete(synchronize_session=False)

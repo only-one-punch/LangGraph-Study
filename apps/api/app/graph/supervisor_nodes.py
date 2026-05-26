@@ -219,6 +219,11 @@ def execute_task(state: SupervisorState, config: RunnableConfig) -> dict[str, An
     # 获取 ACL 过滤后的工具集
     filtered_tools = registry.get_tools_for_caller(agent_name)
 
+    # 设置 sandbox run_id（通过 contextvars 传递给 sandbox 工具函数）
+    from app.tools.sandbox_tools import set_run_id as _set_sandbox_run_id
+
+    _set_sandbox_run_id(run_id_str)
+
     # 查找 agent_task 记录 ID
     task_id = _get_task_id(session, run_id_str, task["order_index"])
 

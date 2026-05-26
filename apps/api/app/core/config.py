@@ -26,6 +26,14 @@ class Settings(BaseSettings):
     langchain_api_key: str = ""
     langchain_project: str = "agent-team-harness"
 
+    # Docker Sandbox（P5）
+    sandbox_enabled: bool = True
+    sandbox_docker_image: str = "python:3.11-slim"
+    sandbox_timeout_seconds: int = 30
+    sandbox_max_memory_mb: int = 512
+    sandbox_cpu_cores: float = 0.5
+    sandbox_workspace_base: str = "sandbox/workspaces"
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
 

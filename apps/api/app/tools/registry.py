@@ -5,6 +5,7 @@
 超时执行和结构化错误返回等核心能力。
 """
 
+import contextvars
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
@@ -245,7 +246,12 @@ class ToolRegistry:
         # 第三步：带超时的工具执行
         try:
             # 将校验后的参数传递给工具函数
-            future = self._executor.submit(tool_def.tool_fn, **validated.model_dump())
+            # Python 3.11 的 ThreadPoolExecutor 不自动传播 contextvars，
+            # 需要手动 copy_context().run 确保 ContextVar 可见
+            ctx = contextvars.copy_context()
+            future = self._executor.submit(
+                ctx.run, tool_def.tool_fn, **validated.model_dump()
+            )
             timeout_seconds = tool_def.timeout_ms / 1000.0
             result = future.result(timeout=timeout_seconds)
             return result

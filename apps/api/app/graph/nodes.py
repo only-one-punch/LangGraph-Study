@@ -11,6 +11,7 @@ import json
 import logging
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import AIMessage, ToolMessage
@@ -268,6 +269,12 @@ def call_tools(state: ReActState, config: RunnableConfig) -> dict[str, Any]:
             # 每个工具调用独立提交，确保已执行的工具有审计记录
             session.commit()
 
+            # ---- SandboxArtifact 写入（sandbox.write_file 成功后） ----
+            if tool_name == "sandbox.write_file" and status == "success":
+                _write_sandbox_artifact(
+                    session, run_id, task_id, tool_args, content
+                )
+
             logger.info(
                 "工具执行完成: tool=%s, status=%s, duration=%dms",
                 tool_name, status, duration_ms,
@@ -352,6 +359,63 @@ def _error_code_to_status(error_code: str) -> str:
         "INTERNAL_ERROR": "error",
     }
     return mapping.get(error_code, "error")
+
+
+def _write_sandbox_artifact(
+    session: Session,
+    run_id: uuid.UUID,
+    task_id: uuid.UUID | None,
+    tool_args: dict[str, Any],
+    content: str,
+) -> None:
+    """
+    sandbox.write_file 成功后写入 SandboxArtifact 记录。
+
+    记录写入的文件路径、内容、语言（从扩展名推断）和安全级别。
+    best-effort 写入，失败不阻断推理。
+
+    参数：
+        session: SQLAlchemy 数据库会话。
+        run_id: Run UUID。
+        task_id: 子任务 UUID，可能为 None。
+        tool_args: 工具调用参数（包含 file_path 和 content）。
+        content: 工具返回的内容字符串。
+    """
+    try:
+        from app.models.sandbox_artifact import SandboxArtifact
+
+        file_path = tool_args.get("file_path", "")
+        file_content = tool_args.get("content", "")
+
+        # 从扩展名推断语言
+        ext = Path(file_path).suffix.lower()
+        language_map = {
+            ".py": "python", ".js": "javascript", ".ts": "typescript",
+            ".html": "html", ".css": "css", ".json": "json",
+            ".md": "markdown", ".txt": "text", ".yml": "yaml",
+            ".yaml": "yaml", ".sh": "shell",
+        }
+        language = language_map.get(ext)
+
+        # 大文件截断（100KB 上限）
+        max_content_length = 100 * 1024
+        if len(file_content) > max_content_length:
+            file_content = file_content[:max_content_length] + "\n...（已截断）"
+
+        artifact = SandboxArtifact(
+            run_id=run_id,
+            task_id=task_id,
+            file_path=file_path,
+            file_name=Path(file_path).name,
+            content=file_content,
+            language=language,
+        )
+        session.add(artifact)
+        session.commit()
+    except Exception:
+        logger.warning("SandboxArtifact 写入失败（不影响推理）", exc_info=True)
+        if session:
+            session.rollback()
 
 
 def _publish_agent_step(

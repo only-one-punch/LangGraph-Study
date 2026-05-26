@@ -8,7 +8,7 @@
 import json
 import os
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -427,32 +427,54 @@ class TestRegistryIntegration:
 
 
 class TestSandboxWriteFile:
-    """Builder 模拟写文件工具测试。"""
+    """Builder 写文件工具测试。"""
 
     def test_write_file_returns_success_message(
-        self, fresh_registry: ToolRegistry
+        self, fresh_registry: ToolRegistry, tmp_path
     ) -> None:
         """
         写文件返回包含路径的成功消息。
         """
-        result = fresh_registry.execute_tool(
-            "sandbox.write_file",
-            "builder",
-            {"file_path": "test.py", "content": "print('hi')"},
-        )
+        from app.tools.sandbox_tools import set_run_id, _current_run_id
+        import uuid as _uuid
+
+        test_id = str(_uuid.uuid4())
+        set_run_id(test_id)
+
+        mock_executor = MagicMock()
+        mock_executor.get_workspace_path.return_value = tmp_path
+
+        with patch("app.tools.sandbox_tools._get_executor", return_value=mock_executor):
+            result = fresh_registry.execute_tool(
+                "sandbox.write_file",
+                "builder",
+                {"file_path": "test.py", "content": "print('hi')"},
+            )
+        _current_run_id.set("")
         assert "file written: test.py" in result
 
     def test_write_file_with_different_path(
-        self, fresh_registry: ToolRegistry
+        self, fresh_registry: ToolRegistry, tmp_path
     ) -> None:
         """
         不同文件路径返回对应的消息。
         """
-        result = fresh_registry.execute_tool(
-            "sandbox.write_file",
-            "builder",
-            {"file_path": "src/main.py", "content": "def main(): pass"},
-        )
+        from app.tools.sandbox_tools import set_run_id, _current_run_id
+        import uuid as _uuid
+
+        test_id = str(_uuid.uuid4())
+        set_run_id(test_id)
+
+        mock_executor = MagicMock()
+        mock_executor.get_workspace_path.return_value = tmp_path
+
+        with patch("app.tools.sandbox_tools._get_executor", return_value=mock_executor):
+            result = fresh_registry.execute_tool(
+                "sandbox.write_file",
+                "builder",
+                {"file_path": "src/main.py", "content": "def main(): pass"},
+            )
+        _current_run_id.set("")
         assert "file written: src/main.py" in result
 
     def test_unauthorized_caller_denied(
@@ -471,34 +493,62 @@ class TestSandboxWriteFile:
 
 
 class TestSandboxExecuteCommand:
-    """Builder 模拟命令执行工具测试。"""
+    """Builder 命令执行工具测试。"""
 
     def test_execute_command_returns_success(
         self, fresh_registry: ToolRegistry
     ) -> None:
         """
-        执行命令返回模拟成功结果，包含命令和退出码。
+        执行命令返回成功结果，包含退出码。
         """
-        result = fresh_registry.execute_tool(
-            "sandbox.execute_command",
-            "builder",
-            {"program": "python", "args": ["-m", "pytest"]},
-        )
-        assert "executed: python -m pytest" in result
+        from app.tools.sandbox_tools import set_run_id, _current_run_id
+        import uuid as _uuid
+
+        test_id = str(_uuid.uuid4())
+        set_run_id(test_id)
+
+        mock_executor = MagicMock()
+        mock_result = MagicMock()
+        mock_result.exit_code = 0
+        mock_result.stdout = "ok\n"
+        mock_result.stderr = ""
+        mock_executor.execute.return_value = mock_result
+
+        with patch("app.tools.sandbox_tools._get_executor", return_value=mock_executor):
+            result = fresh_registry.execute_tool(
+                "sandbox.execute_command",
+                "builder",
+                {"program": "python", "args": ["-m", "pytest"]},
+            )
+        _current_run_id.set("")
         assert "exit_code: 0" in result
 
     def test_execute_command_no_args(
         self, fresh_registry: ToolRegistry
     ) -> None:
         """
-        无参数执行返回仅程序名。
+        无参数执行返回程序名。
         """
-        result = fresh_registry.execute_tool(
-            "sandbox.execute_command",
-            "builder",
-            {"program": "ls"},
-        )
-        assert "executed: ls" in result
+        from app.tools.sandbox_tools import set_run_id, _current_run_id
+        import uuid as _uuid
+
+        test_id = str(_uuid.uuid4())
+        set_run_id(test_id)
+
+        mock_executor = MagicMock()
+        mock_result = MagicMock()
+        mock_result.exit_code = 0
+        mock_result.stdout = "[sandbox stub] executed: ls\n"
+        mock_result.stderr = ""
+        mock_executor.execute.return_value = mock_result
+
+        with patch("app.tools.sandbox_tools._get_executor", return_value=mock_executor):
+            result = fresh_registry.execute_tool(
+                "sandbox.execute_command",
+                "builder",
+                {"program": "ls"},
+            )
+        _current_run_id.set("")
         assert "exit_code: 0" in result
 
     def test_unauthorized_caller_denied(
