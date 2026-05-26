@@ -3,7 +3,7 @@ Supervisor 图构建模块。
 
 提供 build_supervisor_graph 工厂函数，组装多 Agent 编排图：
 START → plan_tasks → execute_task → should_continue_tasks → execute_task/should_retry
-→ should_retry → execute_task(返工)/summarize → END
+→ should_retry → execute_task(返工)/summarize → consolidate_memory → END
 """
 
 import logging
@@ -12,6 +12,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph as CompiledGraph
 
 from app.graph.supervisor_nodes import (
+    consolidate_memory,
     execute_task,
     plan_tasks,
     should_continue_tasks,
@@ -27,27 +28,21 @@ def build_supervisor_graph() -> CompiledGraph:
     """
     构建 Supervisor 多 Agent 编排图。
 
-    组装 LangGraph StateGraph，定义 4 个节点：
+    组装 LangGraph StateGraph，定义 5 个节点：
     - plan_tasks: Supervisor LLM 生成结构化 TaskPlan
     - execute_task: 子 Agent ReAct 循环执行
     - should_retry: 返工判断（条件路由）
     - summarize: 拼接最终报告
+    - consolidate_memory: P8 记忆提炼节点
 
     拓扑：
         START → plan_tasks → execute_task
         execute_task → should_continue_tasks → execute_task（下一个任务）
                                            → should_retry → execute_task（返工）
-                                                          → summarize → END
+                                                          → summarize → consolidate_memory → END
 
     返回：
         CompiledGraph: 编译后的 Supervisor 图实例。
-
-    示例：
-        >>> graph = build_supervisor_graph()
-        >>> result = graph.invoke(
-        ...     {"messages": [...], "run_id": "...", "tasks": [], ...},
-        ...     config={"configurable": {"llm": llm, "session": session, ...}},
-        ... )
     """
     graph = StateGraph(SupervisorState)
 
@@ -55,6 +50,7 @@ def build_supervisor_graph() -> CompiledGraph:
     graph.add_node("plan_tasks", plan_tasks)
     graph.add_node("execute_task", execute_task)
     graph.add_node("summarize", summarize)
+    graph.add_node("consolidate_memory", consolidate_memory)
 
     # 入口边
     graph.add_edge(START, "plan_tasks")
@@ -73,9 +69,6 @@ def build_supervisor_graph() -> CompiledGraph:
     )
 
     # should_retry 作为条件路由的中间节点
-    # 实际路由在 execute_task 内部处理（返工时回退 task_index）
-    # should_continue_tasks 返回 "should_retry" 时意味着所有任务已执行完
-    # 添加一个虚拟节点来桥接到 should_retry 逻辑
     graph.add_node("should_retry_node", lambda state: state)
     graph.add_conditional_edges(
         "should_retry_node",
@@ -86,8 +79,9 @@ def build_supervisor_graph() -> CompiledGraph:
         },
     )
 
-    # summarize 后结束
-    graph.add_edge("summarize", END)
+    # summarize → consolidate_memory → END（P8 记忆提炼）
+    graph.add_edge("summarize", "consolidate_memory")
+    graph.add_edge("consolidate_memory", END)
 
     return graph.compile()
 

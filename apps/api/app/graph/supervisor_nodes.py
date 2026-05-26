@@ -7,6 +7,7 @@ Supervisor 图节点函数。
 - should_continue_tasks: 判断是否还有任务需要执行
 - should_retry: Reviewer 失败时触发返工
 - summarize: 拼接所有子 Agent 输出为最终报告
+- consolidate_memory: P8 记忆提炼节点（run 完成后自动执行）
 """
 
 import logging
@@ -67,14 +68,108 @@ def plan_tasks(state: SupervisorState, config: RunnableConfig) -> dict[str, Any]
     # 从用户第一条消息提取目标
     goal = state["messages"][0].content if state["messages"] else ""
 
+    # P8 记忆检索：从 pgvector 召回相关长期记忆
+    memory_context = ""
+    try:
+        if session and llm:
+            from app.memory.embedding import embedding_service
+            from app.memory.retrieval import memory_retrieval_service
+
+            query_embedding = embedding_service.embed_text(goal)
+            memories = memory_retrieval_service.search(
+                session, query_embedding, top_k=5,
+            )
+            if memories:
+                memory_parts = []
+                for mem in memories:
+                    content = mem.content if hasattr(mem, "content") else str(mem)
+                    memory_parts.append(f"- {content}")
+                memory_context = "相关的长期记忆：\n" + "\n".join(memory_parts)
+                # 发布 memory.retrieved 事件
+                seq += 1
+                if bus and run_id_str:
+                    try:
+                        bus.publish(uuid.UUID(run_id_str), {
+                            "id": str(uuid.uuid4()),
+                            "run_id": run_id_str,
+                            "event_type": "memory.retrieved",
+                            "agent_name": "supervisor",
+                            "data": {"memory_count": len(memories)},
+                            "sequence": seq,
+                        })
+                    except Exception:
+                        logger.warning("memory.retrieved 事件发布失败")
+    except Exception as exc:
+        logger.warning("记忆检索失败（不影响计划生成）: %s", exc)
+        memory_context = ""
+
+    # P10 Skill Matching：在 plan 生成前匹配并加载 Skill 内容
+    skill_context = ""
+    matched: list[str] = []
+    try:
+        from app.skills.loader import skill_loader
+        from app.skills.matcher import skill_matcher
+
+        configurable_skills = configurable.get("skills_metadata")
+        if configurable_skills is None:
+            # Worker 启动时已 scan，此处 fallback
+            from app.core.config import settings
+            configurable_skills = skill_loader.scan(settings.skills_dir)
+
+        # 粗筛 + 精筛
+        candidates = skill_matcher.coarse_match(goal, configurable_skills)
+        if candidates and llm:
+            matched = skill_matcher.fine_match(
+                goal, candidates, llm,
+                metadata_registry=configurable_skills,
+            )
+        else:
+            matched = candidates
+
+        # 加载命中 Skill 的完整内容
+        skill_parts = []
+        for skill_name in matched:
+            content = skill_loader.load_full(skill_name)
+            if content:
+                skill_parts.append(content)
+
+        if skill_parts:
+            skill_context = "\n\n".join(skill_parts)
+            # 发布 skill.matched 事件
+            seq += 1
+            if bus and run_id_str:
+                try:
+                    bus.publish(uuid.UUID(run_id_str), {
+                        "id": str(uuid.uuid4()),
+                        "run_id": run_id_str,
+                        "event_type": "skill.matched",
+                        "agent_name": "supervisor",
+                        "data": {"skill_names": matched},
+                        "sequence": seq,
+                    })
+                except Exception:
+                    logger.warning("skill.matched 事件发布失败")
+    except Exception as exc:
+        logger.warning("Skill matching 失败（不影响计划生成）: %s", exc)
+        skill_context = ""
+
     # 使用 with_structured_output 强制结构化输出
     # method='function_calling' 兼容 DashScope/DeepSeek
     plan: TaskPlan | None = None
     try:
+        plan_prompt = f"请将以下目标拆解为子任务计划：{goal}"
+        context_parts = []
+        if memory_context:
+            context_parts.append(memory_context)
+        if skill_context:
+            context_parts.append(f"参考知识：\n{skill_context}")
+        if context_parts:
+            plan_prompt = (
+                "\n\n".join(context_parts)
+                + f"\n\n---\n\n请将以下目标拆解为子任务计划：{goal}"
+            )
         structured_llm = llm.with_structured_output(TaskPlan, method="function_calling")
-        plan = structured_llm.invoke(
-            [HumanMessage(content=f"请将以下目标拆解为子任务计划：{goal}")]
-        )
+        plan = structured_llm.invoke([HumanMessage(content=plan_prompt)])
     except Exception as exc:
         logger.warning("Supervisor 结构化输出失败，使用默认计划: %s", exc)
 
@@ -131,6 +226,8 @@ def plan_tasks(state: SupervisorState, config: RunnableConfig) -> dict[str, Any]
         "current_task_index": 0,
         "retry_count": 0,
         "sequence_counter": seq,
+        "matched_skills": matched,
+        "memory_context": memory_context,
     }
 
 
@@ -221,8 +318,11 @@ def execute_task(state: SupervisorState, config: RunnableConfig) -> dict[str, An
 
     # 设置 sandbox run_id（通过 contextvars 传递给 sandbox 工具函数）
     from app.tools.sandbox_tools import set_run_id as _set_sandbox_run_id
+    from app.tools.sandbox_tools import set_session as _set_current_session
 
     _set_sandbox_run_id(run_id_str)
+    if session:
+        _set_current_session(session)
 
     # 查找 agent_task 记录 ID
     task_id = _get_task_id(session, run_id_str, task["order_index"])
@@ -256,6 +356,22 @@ def execute_task(state: SupervisorState, config: RunnableConfig) -> dict[str, An
         "sequence_counter": seq,
     }
 
+    # 持久化子 Agent 初始消息（P7）
+    if session and run_id_str:
+        try:
+            from app.memory.message_persistence import message_persistence
+            initial_messages = [
+                SystemMessage(content=agent_config.system_prompt),
+                HumanMessage(content=description),
+            ]
+            message_persistence.persist_messages(
+                session, initial_messages, run_id_str,
+                agent_name=agent_name,
+                task_id=str(task_id) if task_id else None,
+            )
+        except Exception:
+            logger.warning("子 Agent 初始消息持久化失败（不影响推理）")
+
     # 构建子 Agent 的 config
     sub_configurable: dict[str, Any] = {
         "llm": llm,
@@ -270,11 +386,48 @@ def execute_task(state: SupervisorState, config: RunnableConfig) -> dict[str, An
         sub_configurable["task_id"] = str(task_id)
     sub_config: RunnableConfig = {"configurable": sub_configurable}
 
+    # 获取 Agent 的上下文预算（P7 context budget）
+    from app.memory.context_budget import (
+        DEFAULT_CONTEXT_BUDGET,
+        should_summarize,
+    )
+    from app.core.config import settings
+    budget = agent_config.context_budget or getattr(settings, "context_budget_default", DEFAULT_CONTEXT_BUDGET)
+
     # 执行子 Agent ReAct 循环
     output_summary = ""
     task_status = "completed"
     try:
         for _ in range(MAX_ITERATIONS):
+            # P7: 在 call_model 前检查 context budget
+            if should_summarize(sub_state["messages"], budget, llm=llm):
+                try:
+                    from app.memory.summarizer import summarizer_service
+                    old_msgs, recent_msgs = summarizer_service.split_messages(sub_state["messages"])
+                    if old_msgs and llm:
+                        summary = summarizer_service.summarize(old_msgs, llm)
+                        sub_state["messages"] = summarizer_service.build_compressed_messages(
+                            summary, recent_msgs,
+                        )
+                        # 持久化摘要消息
+                        if session and run_id_str:
+                            try:
+                                from app.memory.message_persistence import message_persistence
+                                summary_msg = sub_state["messages"][0]
+                                message_persistence.persist_messages(
+                                    session, [summary_msg], run_id_str,
+                                    agent_name=agent_name,
+                                    task_id=str(task_id) if task_id else None,
+                                )
+                            except Exception:
+                                logger.warning("摘要消息持久化失败（不影响推理）")
+                        logger.info(
+                            "Context budget 触发压缩: %d 条旧消息 → 摘要",
+                            len(old_msgs),
+                        )
+                except Exception:
+                    logger.warning("Summarizer 压缩失败（不影响推理）", exc_info=True)
+
             # call_model
             model_result = call_model(sub_state, sub_config)
             sub_state["messages"].extend(model_result["messages"])
@@ -528,3 +681,60 @@ def summarize(state: SupervisorState, config: RunnableConfig) -> dict[str, Any]:
         "messages": [AIMessage(content=final_summary)],
         "sequence_counter": seq,
     }
+
+
+def consolidate_memory(state: SupervisorState, config: RunnableConfig) -> dict[str, Any]:
+    """
+    P8 记忆提炼节点：run 完成后自动提炼长期记忆提案。
+
+    读取 agent_messages 中的完整对话历史，调用 LLM 提炼记忆提案，
+    写入 memory_items 表（pending_approval 状态）。
+    提炼失败不阻断 run 完成（best-effort 模式）。
+
+    参数：
+        state: Supervisor 图状态。
+        config: RunnableConfig，包含 llm、session、run_id 等。
+
+    返回：
+        dict: 更新后的 sequence_counter。
+    """
+    configurable = config.get("configurable", {})
+    llm = configurable.get("llm")
+    session: Session | None = configurable.get("session")
+    run_id_str: str = configurable.get("run_id", "")
+    bus = configurable.get("event_bus")
+    seq = state.get("sequence_counter", 0)
+
+    if not session or not run_id_str or not llm:
+        logger.info("缺少必要参数，跳过记忆提炼")
+        return {"sequence_counter": seq}
+
+    try:
+        from app.memory.consolidator import memory_consolidator
+
+        proposals = memory_consolidator.consolidate(
+            run_id=run_id_str,
+            session=session,
+            llm=llm,
+        )
+
+        # 发布 memory.consolidated 事件
+        seq += 1
+        if bus:
+            try:
+                bus.publish(uuid.UUID(run_id_str), {
+                    "id": str(uuid.uuid4()),
+                    "run_id": run_id_str,
+                    "event_type": "memory.consolidated",
+                    "agent_name": "memory",
+                    "data": {"proposal_count": len(proposals)},
+                    "sequence": seq,
+                })
+            except Exception:
+                logger.warning("memory.consolidated 事件发布失败")
+
+        logger.info("记忆提炼完成：生成 %d 条提案", len(proposals))
+    except Exception as exc:
+        logger.warning("记忆提炼失败（不影响 run 完成）: %s", exc, exc_info=True)
+
+    return {"sequence_counter": seq}

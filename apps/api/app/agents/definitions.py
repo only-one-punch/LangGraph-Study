@@ -40,6 +40,7 @@ class AgentConfig:
     system_prompt: str
     allowed_tools: set[str] = field(default_factory=set)
     description: str = ""
+    context_budget: int = 0  # 0 表示不限制，由 Settings 默认值控制
 
 
 # Supervisor 角色：负责任务拆解和调度，不直接调用工具

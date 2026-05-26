@@ -19,10 +19,14 @@ from app.tools.registry import registry
 
 logger = logging.getLogger(__name__)
 
-# 通过 contextvars 获取当前 run_id
+# 通过 contextvars 获取当前 run_id 和 session
 # 在 supervisor_nodes.py execute_task 入口处设置
 _current_run_id: contextvars.ContextVar[str] = contextvars.ContextVar(
     "sandbox_run_id", default=""
+)
+# P8: 记忆工具需要从 contextvars 获取数据库会话
+_current_session: contextvars.ContextVar[object | None] = contextvars.ContextVar(
+    "current_session", default=None
 )
 
 
@@ -36,6 +40,41 @@ def set_run_id(run_id: str) -> None:
         run_id (str): Run UUID 字符串。
     """
     _current_run_id.set(run_id)
+
+
+def set_session(session: object) -> None:
+    """
+    功能：
+        设置当前上下文的数据库会话。
+
+    供记忆工具（memory.search, memory.write_proposal）获取数据库会话。
+
+    参数：
+        session: SQLAlchemy Session 实例。
+    """
+    _current_session.set(session)
+
+
+def get_session():
+    """
+    功能：
+        获取当前上下文的数据库会话。
+
+    返回：
+        Session | None: 数据库会话，未设置时返回 None。
+    """
+    return _current_session.get()
+
+
+def get_run_id() -> str:
+    """
+    功能：
+        获取当前上下文的 run_id。
+
+    返回：
+        str: Run UUID 字符串。
+    """
+    return _current_run_id.get()
 
 
 def _get_run_id() -> str:
