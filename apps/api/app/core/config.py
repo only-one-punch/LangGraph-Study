@@ -7,9 +7,10 @@ class Settings(BaseSettings):
     api_port: int = 8000
     log_level: str = "info"
 
-    # OpenAI
+    # OpenAI（支持兼容接口如 DashScope）
     openai_api_key: str = ""
     openai_model: str = "gpt-4o"
+    openai_base_url: str = ""
 
     # PostgreSQL
     database_url: str = "postgresql+psycopg://postgres:postgres@localhost:5433/agent_harness"

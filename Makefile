@@ -4,19 +4,19 @@
 API_DIR    := apps/api
 WEB_DIR    := apps/web
 INFRA_DIR  := infra
-VENV       := $(API_DIR)/.venv
-PYTHON     := $(VENV)/bin/python
-PIP        := $(VENV)/bin/pip
-UVICORN    := $(VENV)/bin/uvicorn
-CELERY     := $(VENV)/bin/celery
+VENV_NAME  := .venv
+PYTHON     := $(VENV_NAME)/bin/python
+PIP        := $(VENV_NAME)/bin/pip
+UVICORN    := $(VENV_NAME)/bin/uvicorn
+CELERY     := $(VENV_NAME)/bin/celery
 
 # --- Install ---
 install: install-api install-web
 
 install-api:
-	@if [ ! -d "$(VENV)" ]; then \
+	@if [ ! -d "$(API_DIR)/$(VENV_NAME)" ]; then \
 		echo "Creating Python virtual environment..."; \
-		cd $(API_DIR) && python3 -m venv .venv; \
+		cd $(API_DIR) && python3 -m venv $(VENV_NAME); \
 	fi
 	@echo "Installing Python dependencies..."
 	cd $(API_DIR) && $(PIP) install -r requirements.txt

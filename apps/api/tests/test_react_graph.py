@@ -683,16 +683,18 @@ class TestReActGraphIntegration:
         assert tool_call_record is not None
         assert tool_call_record.status == ToolCallStatus.success
 
-        # 验证 agent_events 有 tool.call + tool.result 事件
+        # 验证 agent_events：agent.step × 2 + tool.call + tool.result = 4 个事件
         events = (
             db_session.query(AgentEvent)
             .filter(AgentEvent.run_id == run.id)
             .order_by(AgentEvent.sequence)
             .all()
         )
-        assert len(events) == 2
-        assert events[0].event_type == "tool.call"
-        assert events[1].event_type == "tool.result"
+        assert len(events) == 4
+        event_types = [e.event_type for e in events]
+        assert "agent.step" in event_types
+        assert "tool.call" in event_types
+        assert "tool.result" in event_types
 
     def test_graph_ends_without_tool_calls(
         self, db_session: Session

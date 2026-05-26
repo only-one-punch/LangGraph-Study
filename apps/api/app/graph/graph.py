@@ -12,7 +12,7 @@ START → agent(call_model) → should_continue → tools(call_tools) → agent 
 import logging
 
 from langgraph.graph import END, START, StateGraph
-from langgraph.graph.graph import CompiledGraph
+from langgraph.graph.state import CompiledStateGraph as CompiledGraph
 
 from app.graph.nodes import call_model, call_tools, should_continue
 from app.graph.state import ReActState

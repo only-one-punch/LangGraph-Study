@@ -103,25 +103,41 @@ def _run_with_graph(run_uuid: uuid.UUID, session: Session) -> None:
     from app.graph import react_graph
     from app.models.agent_run import AgentRun, RunStatus
 
+    from app.core.event_bus import event_bus as _event_bus
+    from app.models.agent_event import AgentEvent
+
     run = session.query(AgentRun).filter(AgentRun.id == run_uuid).first()
+
+    # 全局递增 sequence 计数器，确保所有事件序列号唯一
+    # 图外事件（run.started / run.completed）和图内事件（agent.step / tool.call / tool.result）
+    # 共享此计数器，避免前端按 sequence 去重时误删事件
+    seq = [0]
 
     # 更新状态为 running 并记录开始时间
     run.status = RunStatus.running
     run.started_at = datetime.datetime.now(datetime.timezone.utc)
     session.commit()
 
+    # 发布 run.started 事件，通知前端 Worker 已启动
+    seq[0] += 1
+    _publish_event(session, run_uuid, "run.started", "react_agent", {"status": "running"}, _event_bus, seq[0])
+
     # 创建 LLM 实例，通过 config 注入图中便于测试时替换
-    llm = ChatOpenAI(
-        model=settings.openai_model,
-        api_key=settings.openai_api_key,
-    )
+    # 支持 DashScope 等 OpenAI 兼容接口，通过 openai_base_url 切换
+    llm_kwargs: dict = {
+        "model": settings.openai_model,
+        "api_key": settings.openai_api_key,
+    }
+    if settings.openai_base_url:
+        llm_kwargs["base_url"] = settings.openai_base_url
+    llm = ChatOpenAI(**llm_kwargs)
 
     # 构建初始状态：用户的 goal 作为第一条 HumanMessage
     initial_state = {
         "messages": [HumanMessage(content=run.goal)],
         "run_id": str(run_uuid),
         "iteration_count": 0,
-        "sequence_counter": 0,
+        "sequence_counter": seq[0],  # 从图外已使用的序列号继续
     }
 
     # 构建 config：将运行时依赖通过 configurable 传递给图节点
@@ -131,14 +147,83 @@ def _run_with_graph(run_uuid: uuid.UUID, session: Session) -> None:
             "session": session,
             "run_id": str(run_uuid),
             "caller": "react_agent",
+            "event_bus": _event_bus,
         }
     }
 
     # 执行 ReAct 图，工具调用过程中 tool node 自动写入
     # tool_calls 表、agent_events 表并通过 event_bus 发布
-    react_graph.invoke(initial_state, config)
+    final_state = react_graph.invoke(initial_state, config)
+
+    # 提取 LLM 最终回复作为 state_summary
+    final_message = final_state["messages"][-1] if final_state.get("messages") else None
+    summary = {"phase": "completed"}
+    if hasattr(final_message, "content") and final_message.content:
+        summary["final_answer"] = final_message.content
 
     # 图执行成功，更新状态为 completed
     run.status = RunStatus.completed
     run.completed_at = datetime.datetime.now(datetime.timezone.utc)
+    run.state_summary = summary
     session.commit()
+
+    # 发布 run.completed 事件，使用图内最终 sequence + 1
+    final_seq = final_state.get("sequence_counter", seq[0]) + 1
+    _publish_event(session, run_uuid, "run.completed", "react_agent", summary, _event_bus, final_seq)
+
+
+def _publish_event(
+    session: Session,
+    run_id: uuid.UUID,
+    event_type: str,
+    agent_name: str,
+    data: dict,
+    bus,
+    sequence: int,
+) -> None:
+    """
+    写入 AgentEvent 并发布到 event_bus。
+
+    统一处理 DB 持久化和 Redis 发布，两步操作互不影响。
+    用于 run.started / run.completed 等生命周期事件，
+    与图内部 call_tools 节点的事件发布模式保持一致。
+
+    参数：
+        session: SQLAlchemy 数据库会话。
+        run_id: 关联的 Run UUID。
+        event_type: 事件类型（如 run.started、run.completed）。
+        agent_name: 产生事件的 Agent 名称。
+        data: 事件负载数据。
+        bus: event_bus 实例，用于 Redis 发布。
+        sequence: 事件序列号，必须全局唯一以避免前端去重误删。
+    """
+    from app.models.agent_event import AgentEvent
+
+    try:
+        event = AgentEvent(
+            id=uuid.uuid4(),
+            run_id=run_id,
+            event_type=event_type,
+            agent_name=agent_name,
+            data=data,
+            sequence=sequence,
+        )
+        session.add(event)
+        session.commit()
+
+        try:
+            bus.publish(run_id, {
+                "id": str(event.id),
+                "run_id": str(run_id),
+                "event_type": event_type,
+                "agent_name": agent_name,
+                "data": data,
+                "sequence": sequence,
+                "created_at": event.created_at.isoformat() if event.created_at else None,
+            })
+        except Exception:
+            logger.warning("Redis publish 失败，不影响数据库写入")
+
+    except Exception:
+        logger.warning("事件写入失败（不影响主流程）: %s", event_type, exc_info=True)
+        session.rollback()

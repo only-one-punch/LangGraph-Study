@@ -14,6 +14,7 @@ import uuid
 from typing import Any
 
 from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END
 from sqlalchemy.orm import Session
 
@@ -28,12 +29,13 @@ logger = logging.getLogger(__name__)
 MAX_ITERATIONS = 10
 
 
-def call_model(state: ReActState, config: dict[str, Any]) -> dict[str, Any]:
+def call_model(state: ReActState, config: RunnableConfig) -> dict[str, Any]:
     """
     调用 LLM 生成回复。
 
     从 RunnableConfig 获取 ChatOpenAI 实例，绑定全部注册工具后
     调用 LLM。LLM 可能返回纯文本回复或带 tool_calls 的 AIMessage。
+    调用完成后发布 agent.step 事件，让前端能看到 LLM 的输出。
 
     参数：
         state: 当前图状态，包含 messages 列表。
@@ -53,6 +55,9 @@ def call_model(state: ReActState, config: dict[str, Any]) -> dict[str, Any]:
     # 从 config 获取 LLM 实例，由调用方注入（便于测试 mock）
     configurable = config.get("configurable", {})
     llm = configurable.get("llm")
+    session: Session | None = configurable.get("session")
+    run_id_str: str = configurable.get("run_id", "")
+    bus = configurable.get("event_bus")
 
     # 将所有注册工具绑定到 LLM，使模型能感知可调用的工具
     bound_llm = llm.bind_tools(registry.all_langchain_tools())
@@ -60,9 +65,17 @@ def call_model(state: ReActState, config: dict[str, Any]) -> dict[str, Any]:
     # 使用完整消息历史调用 LLM，保持上下文连续性
     response = bound_llm.invoke(state["messages"])
 
+    # 发布 agent.step 事件，展示 LLM 回复或工具调用意图
+    iteration = state["iteration_count"] + 1
+    seq = state.get("sequence_counter", 0) + 1
+    _publish_agent_step(
+        session, run_id_str, bus, iteration, response, seq,
+    )
+
     return {
         "messages": [response],
-        "iteration_count": state["iteration_count"] + 1,
+        "iteration_count": iteration,
+        "sequence_counter": seq,
     }
 
 
@@ -105,7 +118,7 @@ def should_continue(state: ReActState) -> str:
     return END
 
 
-def call_tools(state: ReActState, config: dict[str, Any]) -> dict[str, Any]:
+def call_tools(state: ReActState, config: RunnableConfig) -> dict[str, Any]:
     """
     自定义工具执行节点。
 
@@ -257,7 +270,8 @@ def call_tools(state: ReActState, config: dict[str, Any]) -> dict[str, Any]:
                 exc_info=True,
             )
             # 回滚当前未提交的事务，避免后续 commit 受影响
-            session.rollback()
+            if session:
+                session.rollback()
 
         # ---- event_bus 发布 ----
         # 实时推送事件到 Redis，供前端 SSE 订阅
@@ -327,3 +341,78 @@ def _error_code_to_status(error_code: str) -> str:
         "INTERNAL_ERROR": "error",
     }
     return mapping.get(error_code, "error")
+
+
+def _publish_agent_step(
+    session: Session | None,
+    run_id_str: str,
+    bus,
+    iteration: int,
+    response: AIMessage,
+    sequence: int,
+) -> None:
+    """
+    发布 agent.step 事件，展示 LLM 当前轮次的回复。
+
+    LLM 回复可能包含纯文本或 tool_calls 请求。
+    事件负载包含回复摘要，前端据此展示 Agent 推理过程。
+    DB 写入和 Redis 发布互不影响，失败不阻断推理。
+
+    参数：
+        session: SQLAlchemy 数据库会话，可能为 None（测试场景）。
+        run_id_str: Run UUID 字符串。
+        bus: event_bus 实例，可能为 None（测试场景）。
+        iteration: 当前迭代次数。
+        response: LLM 返回的 AIMessage。
+        sequence: 事件序列号，必须唯一以避免前端去重误删。
+    """
+    if not session or not run_id_str:
+        return
+
+    run_id = uuid.UUID(run_id_str)
+
+    # 构建事件数据：区分纯文本回复和工具调用请求
+    data: dict[str, Any] = {"iteration": iteration}
+    if response.tool_calls:
+        data["tool_calls"] = [
+            {"name": tc["name"], "args": tc["args"]}
+            for tc in response.tool_calls
+        ]
+    elif response.content:
+        # 截取前 200 字符作为摘要，避免大段文本塞入事件
+        data["content_preview"] = response.content[:200]
+
+    evt_id = uuid.uuid4()
+
+    try:
+        from app.models.agent_event import AgentEvent
+
+        event = AgentEvent(
+            id=evt_id,
+            run_id=run_id,
+            event_type="agent.step",
+            agent_name="react_agent",
+            data=data,
+            sequence=sequence,
+        )
+        session.add(event)
+        session.commit()
+
+        if bus:
+            try:
+                bus.publish(run_id, {
+                    "id": str(evt_id),
+                    "run_id": run_id_str,
+                    "event_type": "agent.step",
+                    "agent_name": "react_agent",
+                    "data": data,
+                    "sequence": sequence,
+                    "created_at": event.created_at.isoformat() if event.created_at else None,
+                })
+            except Exception:
+                logger.warning("Redis publish 失败，不影响数据库写入")
+
+    except Exception:
+        logger.warning("agent.step 事件写入失败（不影响推理）", exc_info=True)
+        if session:
+            session.rollback()
