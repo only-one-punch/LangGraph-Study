@@ -119,8 +119,8 @@ export function EvalDashboard() {
         listEvalResults(),
       ]);
       setStats(statsData);
-      setCases(casesData.cases);
-      setResults(resultsData.results);
+      setCases(casesData.items);
+      setResults(resultsData.items);
     } catch (e) {
       setError(e instanceof Error ? e.message : "加载评估数据失败");
     } finally {

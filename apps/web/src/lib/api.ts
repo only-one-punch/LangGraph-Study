@@ -270,7 +270,7 @@ export async function getEvalStats(): Promise<EvalStats> {
 /**
  * 获取所有评估用例列表。
  */
-export async function listEvalCases(): Promise<{ cases: EvalCase[] }> {
+export async function listEvalCases(): Promise<{ items: EvalCase[]; total: number }> {
   const res = await fetch(`${API_BASE}/evals/cases`);
   if (!res.ok) throw new Error(`获取评估用例失败: ${res.status}`);
   return res.json();
@@ -285,7 +285,7 @@ export async function listEvalCases(): Promise<{ cases: EvalCase[] }> {
  */
 export async function listEvalResults(
   caseId?: string,
-): Promise<{ results: EvalResult[] }> {
+): Promise<{ items: EvalResult[]; total: number }> {
   const searchParams = new URLSearchParams();
   if (caseId) searchParams.set("case_id", caseId);
   const query = searchParams.toString();
@@ -345,5 +345,214 @@ export interface ToolsListResponse {
 export async function listTools(): Promise<ToolsListResponse> {
   const res = await fetch(`${API_BASE}/tools`);
   if (!res.ok) throw new Error(`获取工具列表失败: ${res.status}`);
+  return res.json();
+}
+
+// ========== Memory 记忆管理 ==========
+
+/** 记忆提案 */
+export interface MemoryProposal {
+  id: string;
+  content: string;
+  memory_type: string;
+  importance: number;
+  status: string;
+  created_at: string | null;
+}
+
+/** 记忆提案列表响应 */
+export interface MemoryProposalListResponse {
+  items: MemoryProposal[];
+  total: number;
+}
+
+/** 记忆条目 */
+export interface MemoryItem {
+  id: string;
+  content: string;
+  memory_type: string;
+  scope: string;
+  importance: number;
+  status: string;
+  confidence: number | null;
+  source_summary: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  has_embedding: boolean;
+}
+
+/** 记忆条目列表响应 */
+export interface MemoryItemListResponse {
+  items: MemoryItem[];
+  total: number;
+}
+
+/** 记忆审批操作响应 */
+export interface MemoryApprovalResponse {
+  id: string;
+  status: string;
+  message: string;
+}
+
+/**
+ * 获取 pending_approval 状态的记忆提案列表。
+ */
+export async function listMemoryProposals(params?: {
+  limit?: number;
+  offset?: number;
+}): Promise<MemoryProposalListResponse> {
+  const searchParams = new URLSearchParams();
+  if (params?.limit) searchParams.set("limit", String(params.limit));
+  if (params?.offset) searchParams.set("offset", String(params.offset));
+  const query = searchParams.toString();
+  const url = `${API_BASE}/memory/proposals${query ? `?${query}` : ""}`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`获取记忆提案失败: ${res.status}`);
+  return res.json();
+}
+
+/**
+ * 获取记忆条目列表，支持按 scope、memory_type、status 过滤。
+ */
+export async function listMemoryItems(params?: {
+  scope?: string;
+  memory_type?: string;
+  status?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<MemoryItemListResponse> {
+  const searchParams = new URLSearchParams();
+  if (params?.scope) searchParams.set("scope", params.scope);
+  if (params?.memory_type) searchParams.set("memory_type", params.memory_type);
+  if (params?.status) searchParams.set("status", params.status);
+  if (params?.limit) searchParams.set("limit", String(params.limit));
+  if (params?.offset) searchParams.set("offset", String(params.offset));
+  const query = searchParams.toString();
+  const url = `${API_BASE}/memory/items${query ? `?${query}` : ""}`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`获取记忆列表失败: ${res.status}`);
+  return res.json();
+}
+
+/**
+ * 获取单条记忆详情。
+ */
+export async function getMemoryItem(itemId: string): Promise<MemoryItem> {
+  const res = await fetch(`${API_BASE}/memory/items/${itemId}`);
+  if (!res.ok) throw new Error(`获取记忆详情失败: ${res.status}`);
+  return res.json();
+}
+
+/**
+ * 审批记忆提案，激活记忆并生成 embedding。
+ */
+export async function approveMemoryItem(
+  itemId: string,
+): Promise<MemoryApprovalResponse> {
+  const res = await fetch(`${API_BASE}/memory/items/${itemId}/approve`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error(`审批记忆失败: ${res.status}`);
+  return res.json();
+}
+
+/**
+ * 拒绝记忆提案，将状态改为 disabled。
+ */
+export async function rejectMemoryItem(
+  itemId: string,
+): Promise<MemoryApprovalResponse> {
+  const res = await fetch(`${API_BASE}/memory/items/${itemId}/reject`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error(`拒绝记忆失败: ${res.status}`);
+  return res.json();
+}
+
+// ========== MCP Approvals 审批管理 ==========
+
+/** MCP 审批记录 */
+export interface McpApproval {
+  approval_id: string;
+  tool_name: string;
+  input_data: Record<string, unknown>;
+  status: "pending" | "approved" | "rejected";
+  created_at: string;
+}
+
+/** MCP 审批列表响应 */
+export interface McpApprovalListResponse {
+  approvals: McpApproval[];
+  count: number;
+}
+
+/** MCP 审批操作响应 */
+export interface McpApprovalActionResponse {
+  approval_id: string;
+  status: string;
+  message: string;
+}
+
+/**
+ * 获取所有待审批的 MCP 写操作。
+ */
+export async function listPendingApprovals(): Promise<McpApprovalListResponse> {
+  const res = await fetch(`${API_BASE}/mcp/pending-approvals`);
+  if (!res.ok) throw new Error(`获取审批列表失败: ${res.status}`);
+  return res.json();
+}
+
+/**
+ * 批准 MCP 写操作。
+ */
+export async function approveApproval(
+  approvalId: string,
+): Promise<McpApprovalActionResponse> {
+  const res = await fetch(`${API_BASE}/mcp/approvals/${approvalId}/approve`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error(`批准操作失败: ${res.status}`);
+  return res.json();
+}
+
+/**
+ * 拒绝 MCP 写操作。
+ */
+export async function rejectApproval(
+  approvalId: string,
+): Promise<McpApprovalActionResponse> {
+  const res = await fetch(`${API_BASE}/mcp/approvals/${approvalId}/reject`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error(`拒绝操作失败: ${res.status}`);
+  return res.json();
+}
+
+// ========== Run Tasks 子任务 ==========
+
+/** 子任务记录 */
+export interface AgentTask {
+  id: string;
+  agent_name: string;
+  description: string;
+  status: string;
+  output_summary: string | null;
+  order_index: number;
+  created_at: string;
+  updated_at: string;
+}
+
+/** 子任务列表响应 */
+export interface TaskListResponse {
+  items: AgentTask[];
+  total: number;
+}
+
+/**
+ * 获取指定 Run 的子任务列表。
+ */
+export async function getRunTasks(runId: string): Promise<TaskListResponse> {
+  const res = await fetch(`${API_BASE}/runs/${runId}/tasks`);
+  if (!res.ok) throw new Error(`获取子任务列表失败: ${res.status}`);
   return res.json();
 }

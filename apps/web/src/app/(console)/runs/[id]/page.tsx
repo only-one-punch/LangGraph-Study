@@ -7,8 +7,10 @@ import {
   getRun,
   cancelRun,
   getToolCalls,
+  getRunTasks,
   type Run,
   type ToolCall,
+  type AgentTask,
 } from "@/lib/api";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { TraceViewer } from "@/components/trace/trace-viewer";
@@ -46,13 +48,24 @@ const TOOL_CALL_STATUS_COLORS: Record<string, string> = {
 };
 
 /**
+ * 子任务状态对应的文字颜色。
+ */
+const TASK_STATUS_COLORS: Record<string, string> = {
+  pending: "text-gray-500",
+  running: "text-blue-400 animate-pulse",
+  completed: "text-green-400",
+  failed: "text-red-400",
+  skipped: "text-yellow-400",
+};
+
+/**
  * Run Detail 页面。
  *
  * 功能：
  *   展示单个 Run 的详细信息，使用 Tab 布局组织三个面板：
- *   - Overview: Run 基本信息卡片 + Agent 执行拓扑图 + 工具调用面板
+ *   - Overview: Run 基本信息卡片 + Agent 执行拓扑图 + 子任务 + 工具调用面板
  *   - Trace: 实时事件时间线（使用独立的 TraceViewer 组件）
- *   - Sandbox: 沙箱执行环境（后续 Unit 6 实现）
+ *   - Sandbox: 沙箱执行环境
  *
  * 参数：
  *   params - Next.js 路由参数（Promise 形式，包含 id）
@@ -62,6 +75,7 @@ export default function RunDetailPage({ params }: { params: Promise<{ id: string
   const [run, setRun] = useState<Run | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [toolCalls, setToolCalls] = useState<ToolCall[]>([]);
+  const [tasks, setTasks] = useState<AgentTask[]>([]);
 
   // 解析路由参数
   useEffect(() => {
@@ -85,14 +99,18 @@ export default function RunDetailPage({ params }: { params: Promise<{ id: string
   }, [runId]);
 
   /**
-   * 刷新工具调用记录列表。
+   * 刷新工具调用记录和子任务列表。
    * 仅在 Run 到达终态时调用一次。
    */
   const refreshToolCalls = useCallback(async () => {
     if (!runId) return;
     try {
-      const res = await getToolCalls(runId);
-      setToolCalls(res.items);
+      const [tcRes, taskRes] = await Promise.all([
+        getToolCalls(runId),
+        getRunTasks(runId),
+      ]);
+      setToolCalls(tcRes.items);
+      setTasks(taskRes.items);
     } catch {
       // 工具调用加载失败不影响主流程
     }
@@ -184,7 +202,7 @@ export default function RunDetailPage({ params }: { params: Promise<{ id: string
                 <TabsTrigger value="sandbox">Sandbox</TabsTrigger>
               </TabsList>
 
-              {/* Overview Tab：Agent 拓扑图 + 状态摘要 + 工具调用面板 */}
+              {/* Overview Tab */}
               <TabsContent value="overview">
                 <div className="mt-4 space-y-4">
                   {/* Agent 执行拓扑图 */}
@@ -192,6 +210,43 @@ export default function RunDetailPage({ params }: { params: Promise<{ id: string
                     <h2 className="text-sm text-muted-foreground mb-2">Agent 执行拓扑</h2>
                     <AgentGraph runId={runId} />
                   </div>
+
+                  {/* 子任务列表 */}
+                  {tasks.length > 0 && (
+                    <div className="rounded-lg border border-gray-800 bg-gray-950 overflow-hidden">
+                      <div className="px-4 py-2 border-b border-gray-800 text-sm text-gray-500 font-mono">
+                        子任务 ({tasks.length})
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs font-mono">
+                          <thead>
+                            <tr className="border-b border-gray-800 text-gray-500">
+                              <th className="px-3 py-2 text-left">#</th>
+                              <th className="px-3 py-2 text-left">Agent</th>
+                              <th className="px-3 py-2 text-left">描述</th>
+                              <th className="px-3 py-2 text-left">状态</th>
+                              <th className="px-3 py-2 text-left">输出</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {tasks.map((task) => (
+                              <tr key={task.id} className="border-b border-gray-800/50 hover:bg-gray-900/50">
+                                <td className="px-3 py-2 text-gray-600">{task.order_index}</td>
+                                <td className="px-3 py-2 text-cyan-400">{task.agent_name}</td>
+                                <td className="px-3 py-2 text-gray-400 max-w-[250px] truncate">{task.description}</td>
+                                <td className={`px-3 py-2 ${TASK_STATUS_COLORS[task.status] || "text-gray-400"}`}>
+                                  {task.status}
+                                </td>
+                                <td className="px-3 py-2 text-gray-500 max-w-[200px] truncate">
+                                  {task.output_summary || "-"}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
 
                   {/* 状态摘要卡片 */}
                   {run.state_summary && Object.keys(run.state_summary).length > 0 && (
@@ -255,7 +310,7 @@ export default function RunDetailPage({ params }: { params: Promise<{ id: string
                   )}
 
                   {/* 无工具调用时的提示 */}
-                  {toolCalls.length === 0 && !TERMINAL_STATES.has(run.status) && (
+                  {toolCalls.length === 0 && tasks.length === 0 && !TERMINAL_STATES.has(run.status) && (
                     <div className="text-center py-4 text-gray-600 text-xs">
                       查看实时事件时间线请切换到 <span className="text-primary font-medium">Trace</span> 标签页
                     </div>
@@ -270,10 +325,16 @@ export default function RunDetailPage({ params }: { params: Promise<{ id: string
                 </div>
               </TabsContent>
 
-              {/* Sandbox Tab：后续 Unit 6 实现 */}
+              {/* Sandbox Tab：链接到独立沙箱页面 */}
               <TabsContent value="sandbox">
-                <div className="mt-4 text-center py-12 text-gray-600 text-sm">
-                  Sandbox 沙箱执行环境将在后续版本实现
+                <div className="mt-4">
+                  <Link
+                    href={`/runs/${runId}/sandbox`}
+                    className="block rounded-lg border border-gray-800 bg-gray-900/50 p-8 text-center hover:border-gray-600 transition-colors"
+                  >
+                    <p className="text-sm text-gray-400 mb-2">查看沙箱文件浏览器</p>
+                    <p className="text-xs text-muted-foreground">浏览 Run 的沙箱产物、查看文件内容</p>
+                  </Link>
                 </div>
               </TabsContent>
             </Tabs>
